@@ -44,13 +44,133 @@ impl PiApp {
         Some(first)
     }
 
+    /// Physical prompt keys remain available when editor actions are rebound.
+    /// Input/editor requests retain their own Enter handling.
+    pub(super) fn handle_extension_card_navigation(&mut self, key: &KeyMsg) -> bool {
+        if key.paste || key.alt {
+            return false;
+        }
+        if self.active_input_card_kind != Some(InputCardKind::Extension) {
+            return false;
+        }
+        if key.key_type == KeyType::Esc {
+            return self.dismiss_active_input_card();
+        }
+        let Some(request) = self.active_extension_ui.as_ref() else {
+            return false;
+        };
+        let input = self.input.value();
+        if !input.trim().is_empty() {
+            return key.key_type == KeyType::Enter
+                && matches!(request.method.as_str(), "confirm" | "select")
+                && self.resolve_active_extension_ui_with_line(&input);
+        }
+        let Some(nav) = self.active_extension_ui_navigation.as_mut() else {
+            return false;
+        };
+        if request.id != nav.request_id {
+            return false;
+        }
+        let count = match request.method.as_str() {
+            "confirm" => 2,
+            "select" => request
+                .payload
+                .get("options")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len),
+            _ => 0,
+        };
+        if count == 0 {
+            return false;
+        }
+        match key.key_type {
+            KeyType::Up => nav.selected = (nav.selected + count - 1) % count,
+            KeyType::Down => nav.selected = (nav.selected + 1) % count,
+            KeyType::Enter => {
+                let input = if request.method == "confirm" {
+                    if nav.selected == 0 {
+                        "yes".to_string()
+                    } else {
+                        "no".to_string()
+                    }
+                } else {
+                    (nav.selected + 1).to_string()
+                };
+                return self.resolve_active_extension_ui_with_line(&input);
+            }
+            _ => return false,
+        }
+        self.refresh_active_extension_card();
+        true
+    }
+
+    /// Ask owns unmodified Enter/Esc independently of editor keybindings.
+    /// Typed replies use the number/label/Other parser; arrows and Space only
+    /// move or toggle choices while the reply editor is empty.
+    pub(super) fn handle_ask_card_navigation(&mut self, key: &KeyMsg) -> bool {
+        if key.paste || key.alt {
+            return false;
+        }
+        if self.active_input_card_kind != Some(InputCardKind::Ask) {
+            return false;
+        }
+        if key.key_type == KeyType::Esc {
+            return self.dismiss_active_ask_ui();
+        }
+        let input = self.input.value();
+        if !input.trim().is_empty() {
+            return key.key_type == KeyType::Enter && self.handle_ask_ui_input(&input);
+        }
+        let Some(card) = self.active_ask_ui.as_mut() else {
+            return false;
+        };
+        let Some(question) = card.request.request.questions.get(card.question_index) else {
+            return false;
+        };
+        let count = question.options.len();
+        if count == 0 {
+            return false;
+        }
+        match key.key_type {
+            KeyType::Up => card.selected = (card.selected + count - 1) % count,
+            KeyType::Down => card.selected = (card.selected + 1) % count,
+            KeyType::Space if question.multi => {
+                if let Some(index) = card.checked.iter().position(|&i| i == card.selected) {
+                    card.checked.remove(index);
+                } else {
+                    card.checked.push(card.selected);
+                }
+            }
+            KeyType::Enter => {
+                let input = if question.multi {
+                    if card.checked.is_empty() {
+                        return true;
+                    }
+                    let mut choices = card.checked.clone();
+                    choices.sort_unstable();
+                    choices
+                        .iter()
+                        .map(|i| (i + 1).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    (card.selected + 1).to_string()
+                };
+                return self.handle_ask_ui_input(&input);
+            }
+            _ => return false,
+        }
+        self.refresh_active_ask_card();
+        true
+    }
+
     pub(super) fn handle_capability_prompt_key(&mut self, key: &KeyMsg) -> Option<Cmd> {
         let prompt = self.capability_prompt.as_mut()?;
 
         match key.key_type {
             // Navigate between buttons.
-            KeyType::Right | KeyType::Tab => prompt.focus_next(),
-            KeyType::Left => prompt.focus_prev(),
+            KeyType::Right | KeyType::Down | KeyType::Tab => prompt.focus_next(),
+            KeyType::Left | KeyType::Up => prompt.focus_prev(),
             KeyType::Runes if key.runes == ['l'] => prompt.focus_next(),
             KeyType::Runes if key.runes == ['h'] => prompt.focus_prev(),
 
@@ -460,54 +580,40 @@ impl PiApp {
     }
 
     pub(super) fn cycle_thinking_level(&mut self) {
-        let levels = self.model_entry.available_thinking_levels();
-        if levels.len() <= 1 {
-            self.status_message = Some("Current model does not support thinking".to_string());
-            return;
-        }
-
-        let Ok(mut agent_guard) = self.agent.try_lock() else {
-            self.status_message = Some("Agent busy; try again".to_string());
-            return;
+        let next = {
+            let Ok(agent_guard) = self.agent.try_lock() else {
+                self.status_message = Some("Agent busy; try again".to_string());
+                return;
+            };
+            let Ok(session_guard) = self.session.try_lock() else {
+                self.status_message = Some("Session busy; try again".to_string());
+                return;
+            };
+            let entry = agent_guard
+                .handle
+                .session()
+                .current_model_entry()
+                .unwrap_or_else(|| self.model_entry.clone());
+            let levels = entry.available_thinking_levels();
+            if levels.len() <= 1 {
+                self.status_message = Some("Current model does not support thinking".to_string());
+                return;
+            }
+            let current = session_guard
+                .effective_thinking_level_for_current_path()
+                .as_deref()
+                .and_then(|value| value.parse::<crate::model::ThinkingLevel>().ok())
+                .or_else(|| agent_guard.stream_options().thinking_level)
+                .unwrap_or_default();
+            let current_index = levels
+                .iter()
+                .position(|level| *level == current)
+                .unwrap_or(0);
+            levels[(current_index + 1) % levels.len()]
         };
-        let Ok(mut session_guard) = self.session.try_lock() else {
-            self.status_message = Some("Session busy; try again".to_string());
-            return;
-        };
-
-        let current = session_guard
-            .effective_thinking_level_for_current_path()
-            .as_deref()
-            .and_then(|value| value.parse::<crate::model::ThinkingLevel>().ok())
-            .or_else(|| agent_guard.stream_options().thinking_level)
-            .unwrap_or_default();
-
-        let current_index = levels
-            .iter()
-            .position(|level| *level == current)
-            .unwrap_or(0);
-        let next = levels[(current_index + 1) % levels.len()];
-
-        let previous_level = session_guard
-            .effective_thinking_level_for_current_path()
-            .as_deref()
-            .and_then(|value| value.parse::<crate::model::ThinkingLevel>().ok());
-        session_guard.header.thinking_level = Some(next.to_string());
-        let changed = previous_level != Some(next);
-        if changed {
-            session_guard.append_thinking_level_change(next.to_string());
+        if let Err(error) = self.request_manual_thinking_selection(next) {
+            self.status_message = Some(error);
         }
-
-        agent_guard.stream_options_mut().thinking_level = Some(next);
-        agent_guard.plans.forget_model_restore();
-        drop(session_guard);
-        drop(agent_guard);
-
-        if changed {
-            self.spawn_save_session();
-        }
-
-        self.status_message = Some(format!("Thinking level: {next}"));
     }
 
     pub(super) fn quit_cmd(&mut self) -> Cmd {
@@ -1324,6 +1430,273 @@ mod tests {
         app
     }
 
+    fn build_prompt_key_test_app() -> PiApp {
+        let current = model_entry("openai", "gpt-4o-mini", Some("test-key"), HashMap::new());
+        let mut app = build_test_app(current.clone(), vec![current]);
+        let dir = tempfile::tempdir().expect("keybindings directory");
+        let path = dir.path().join("keybindings.json");
+        std::fs::write(&path, r#"{"submit": [], "interrupt": []}"#).expect("write keybindings");
+        app.keybindings = KeyBindings::load(&path).expect("load keybindings");
+        app
+    }
+
+    fn keyboard_ask_request() -> crate::ask::AskRequest {
+        serde_json::from_value(json!({
+            "questions": [
+                {"id": "choice", "question": "Which option?", "options": [
+                    {"label": "Alpha"}, {"label": "Beta"}
+                ]},
+                {"id": "other", "question": "Anything else?", "options": [
+                    {"label": "Yes"}, {"label": "No"}
+                ]}
+            ]
+        }))
+        .expect("valid ask request")
+    }
+
+    #[test]
+    fn ask_typed_enter_works_with_submit_unbound_and_restores_the_draft() {
+        let mut app = build_prompt_key_test_app();
+        let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        let (tx, mut rx) = mpsc::channel(1);
+        tool.install_channel_ui(tx);
+        app.ask_tool = Some(tool.clone());
+        let mut pending = Box::pin(tool.prompt_installed(keyboard_ask_request()));
+        let request = runtime().block_on(async {
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            rx.recv(&Cx::for_request()).await.expect("ask reaches UI")
+        });
+        app.input.set_value("draft before the question");
+        let _ = app.handle_pi_message(PiMsg::AskUiRequest(request));
+        app.agent_state = AgentState::ToolRunning;
+
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+        assert_eq!(app.active_ask_ui.as_ref().unwrap().selected, 1);
+        app.input.set_value("1");
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+        let card = app.active_ask_ui.as_ref().expect("second question remains");
+        assert_eq!(card.question_index, 1);
+        assert_eq!(card.answers[0].selected, vec!["Alpha"]);
+        assert!(app.input.value().is_empty());
+
+        app.input.set_value("custom answer with spaces");
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Space)));
+        assert!(app.active_ask_ui.as_ref().unwrap().checked.is_empty());
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+        assert!(app.active_ask_ui.is_none());
+        assert_eq!(app.input.value(), "draft before the question");
+        assert!(app.message_queue.lock().unwrap().pop_steering().is_empty());
+        let response = runtime().block_on(pending).expect("ask is answered");
+        assert!(!response.dismissed);
+        assert_eq!(response.answers[0].selected, vec!["Alpha"]);
+        assert_eq!(
+            response.answers[1].other.as_deref(),
+            Some("custom answer with spaces")
+        );
+    }
+
+    #[test]
+    fn ask_escape_with_interrupt_unbound_dismisses_a_typed_answer() {
+        let mut app = build_prompt_key_test_app();
+        let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        let (tx, mut rx) = mpsc::channel(1);
+        tool.install_channel_ui(tx);
+        app.ask_tool = Some(tool.clone());
+        let mut pending = Box::pin(tool.prompt_installed(keyboard_ask_request()));
+        let request = runtime().block_on(async {
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            rx.recv(&Cx::for_request()).await.expect("ask reaches UI")
+        });
+        app.input.set_value("parked prompt");
+        let _ = app.handle_pi_message(PiMsg::AskUiRequest(request));
+        app.agent_state = AgentState::ToolRunning;
+        app.input.set_value("unfinished answer");
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
+        assert!(app.active_ask_ui.is_none());
+        assert_eq!(app.input.value(), "parked prompt");
+        assert_eq!(app.agent_state, AgentState::ToolRunning);
+        let response = runtime().block_on(pending).expect("ask is dismissed");
+        assert!(response.dismissed);
+        assert!(response.answers.is_empty());
+    }
+
+    #[test]
+    fn extension_modal_keys_work_with_editor_actions_unbound() {
+        let mut app = build_prompt_key_test_app();
+        let manager = crate::extensions::ExtensionManager::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        manager.set_ui_sender(tx);
+        app.extensions = Some(manager.clone());
+
+        for (id, method, input, key, expected, cancelled) in [
+            (
+                "select",
+                "select",
+                "2",
+                KeyType::Enter,
+                Some(json!("b")),
+                false,
+            ),
+            (
+                "confirm",
+                "confirm",
+                "no",
+                KeyType::Enter,
+                Some(json!(false)),
+                false,
+            ),
+            ("cancel", "confirm", "yes", KeyType::Esc, None, true),
+            (
+                "editor",
+                "editor",
+                "line one\nline two",
+                KeyType::Esc,
+                None,
+                true,
+            ),
+        ] {
+            let mut pending = Box::pin(
+                manager.request_ui(
+                    ExtensionUiRequest::new(
+                        id,
+                        method,
+                        json!({"title": "Choose", "options": [
+                            {"label": "Alpha", "value": "a"},
+                            {"label": "Beta", "value": "b"}
+                        ]}),
+                    )
+                    .with_timeout_ms(5_000),
+                ),
+            );
+            let request = runtime().block_on(async {
+                assert!(futures::poll!(pending.as_mut()).is_pending());
+                rx.recv(&Cx::for_request())
+                    .await
+                    .expect("extension reaches UI")
+            });
+            app.input.set_value("parked prompt");
+            let _ = app.handle_pi_message(PiMsg::ExtensionUiRequest(request));
+            app.input.set_value(input);
+            if method == "editor" {
+                assert!(!app.handle_extension_card_navigation(&KeyMsg::from_type(KeyType::Enter)));
+                assert_eq!(
+                    app.input.value(),
+                    input,
+                    "editor Enter stays with the editor"
+                );
+            }
+            let _ = app.update(Message::new(KeyMsg::from_type(key)));
+            assert!(app.active_extension_ui.is_none(), "{id}");
+            assert!(app.active_extension_ui_navigation.is_none(), "{id}");
+            assert_eq!(app.input.value(), "parked prompt", "{id}");
+            let response = runtime()
+                .block_on(pending)
+                .expect("extension request completes")
+                .expect("extension receives a response");
+            assert_eq!(response.value, expected, "{id}");
+            assert_eq!(response.cancelled, cancelled, "{id}");
+        }
+    }
+
+    #[test]
+    fn prompt_navigation_does_not_consume_paste_or_modified_keys() {
+        let mut app = build_prompt_key_test_app();
+        let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        tool.register_channel_ui_request_for_tests("modified-keys");
+        app.ask_tool = Some(tool);
+        let _ = app.handle_pi_message(PiMsg::AskUiRequest(crate::ask::AskUiRequest {
+            id: "modified-keys".to_string(),
+            request: keyboard_ask_request(),
+        }));
+        for kind in [InputCardKind::Ask, InputCardKind::Extension] {
+            for key_type in [
+                KeyType::Up,
+                KeyType::Down,
+                KeyType::Space,
+                KeyType::Enter,
+                KeyType::Esc,
+            ] {
+                for paste in [false, true] {
+                    let mut key = KeyMsg::from_type(key_type);
+                    key.paste = paste;
+                    key.alt = !paste;
+                    let consumed = match kind {
+                        InputCardKind::Ask => app.handle_ask_card_navigation(&key),
+                        InputCardKind::Extension => app.handle_extension_card_navigation(&key),
+                    };
+                    assert!(
+                        !consumed,
+                        "modified or pasted {key_type:?} must not act on the card"
+                    );
+                }
+            }
+            for key_type in [
+                KeyType::ShiftEnter,
+                KeyType::CtrlEnter,
+                KeyType::ShiftDown,
+                KeyType::CtrlUp,
+            ] {
+                let key = KeyMsg::from_type(key_type);
+                let consumed = match kind {
+                    InputCardKind::Ask => app.handle_ask_card_navigation(&key),
+                    InputCardKind::Extension => app.handle_extension_card_navigation(&key),
+                };
+                assert!(!consumed, "{key_type:?} belongs to editor bindings");
+            }
+            match kind {
+                InputCardKind::Ask => {
+                    let card = app.active_ask_ui.as_ref().expect("Ask remains active");
+                    assert_eq!(card.selected, 0);
+                    assert!(card.checked.is_empty());
+                    assert!(app.dismiss_active_ask_ui());
+                    let _ =
+                        app.handle_pi_message(PiMsg::ExtensionUiRequest(ExtensionUiRequest::new(
+                            "modified-extension",
+                            "confirm",
+                            json!({"title": "Approve?"}),
+                        )));
+                }
+                InputCardKind::Extension => {
+                    assert!(app.active_extension_ui.is_some());
+                    assert_eq!(
+                        app.active_extension_ui_navigation
+                            .as_ref()
+                            .unwrap()
+                            .selected,
+                        1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn picker_keys_do_not_navigate_confirm_or_cancel_the_underlying_ask() {
+        let mut app = build_prompt_key_test_app();
+        let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+        tool.register_channel_ui_request_for_tests("behind-picker");
+        app.ask_tool = Some(tool);
+        let _ = app.handle_pi_message(PiMsg::AskUiRequest(crate::ask::AskUiRequest {
+            id: "behind-picker".to_string(),
+            request: keyboard_ask_request(),
+        }));
+        app.settings_ui = Some(SettingsUiState::new());
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+        assert_eq!(app.settings_ui.as_ref().unwrap().selected, 1);
+        assert_eq!(app.active_ask_ui.as_ref().unwrap().selected, 0);
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Up)));
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+        assert!(app.settings_ui.is_none());
+        assert_eq!(app.active_ask_ui.as_ref().unwrap().question_index, 0);
+
+        app.settings_ui = Some(SettingsUiState::new());
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
+        assert!(app.settings_ui.is_none());
+        assert!(app.active_ask_ui.is_some());
+        let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+        assert_eq!(app.active_ask_ui.as_ref().unwrap().selected, 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn clipboard_capture_publishes_only_successful_png_and_reaps_slow_helper() {
@@ -1576,10 +1949,23 @@ mod tests {
         let mut current = model_entry("ollama", "llama3.2", None, HashMap::new());
         current.auth_header = false;
         current.model.reasoning = false;
-        let mut app = build_test_app(current.clone(), vec![current]);
+        let provider = crate::providers::create_provider(&current, None).expect("provider");
+        let (mut app, mut events) = build_test_app_with_event_rx(current.clone(), vec![current]);
+        app.agent.try_lock().unwrap().set_provider(provider);
+        app.session.try_lock().unwrap().set_model_header(
+            Some(app.model_entry.model.provider.clone()),
+            Some(app.model_entry.model.id.clone()),
+            None,
+        );
 
-        let _ = app.handle_slash_command(SlashCommand::Thinking, "high");
-        let _ = app.handle_slash_command(SlashCommand::Thinking, "high");
+        for _ in 0..2 {
+            let _ = app.handle_slash_command(SlashCommand::Thinking, "high");
+            assert!(
+                runtime()
+                    .block_on(app.settle_model_selection_for_test(&mut events))
+                    .is_none()
+            );
+        }
 
         let agent_guard = app.agent.try_lock().expect("agent lock");
         assert_eq!(
@@ -1604,11 +1990,23 @@ mod tests {
     #[test]
     fn cycle_thinking_level_action_updates_runtime_and_session_state() {
         let current = model_entry("openai", "gpt-5.2", Some("old-key"), HashMap::new());
-        let mut app = build_test_app(current.clone(), vec![current]);
+        let provider = crate::providers::create_provider(&current, None).expect("provider");
+        let (mut app, mut events) = build_test_app_with_event_rx(current.clone(), vec![current]);
+        app.agent.try_lock().unwrap().set_provider(provider);
+        app.session.try_lock().unwrap().set_model_header(
+            Some(app.model_entry.model.provider.clone()),
+            Some(app.model_entry.model.id.clone()),
+            None,
+        );
 
         app.handle_action(
             AppAction::CycleThinkingLevel,
             &KeyMsg::from_type(KeyType::ShiftTab),
+        );
+        assert!(
+            runtime()
+                .block_on(app.settle_model_selection_for_test(&mut events))
+                .is_none()
         );
 
         let agent_guard = app.agent.try_lock().expect("agent lock");

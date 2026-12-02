@@ -241,6 +241,13 @@ pub struct PlanState {
     inner: Arc<RwLock<PlanStateInner>>,
 }
 
+/// Identity of the active plan context, independent of its changing mode or
+/// proposal. Navigation and explicit model/effort intent retire automatic
+/// model-role ownership; ordinary appends and plan decisions keep it.
+/// Retaining the allocation prevents ABA without invalidating a plan review.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PlanContextOrigin(Arc<()>);
+
 /// An immutable review of one specific submission, shared without copying its
 /// text. A new submission gets a new identity even when its bytes are identical.
 ///
@@ -276,6 +283,7 @@ impl std::fmt::Debug for PlanReview {
 
 #[derive(Debug, Default)]
 struct PlanStateInner {
+    context_origin: PlanContextOrigin,
     mode: PlanMode,
     plan: Option<Arc<str>>,
     /// The SDK-owned prompt pin survives raw gate transitions so SDK exit can
@@ -298,6 +306,28 @@ impl PlanState {
         self.inner
             .read()
             .map_or(PlanMode::Planning, |inner| inner.mode)
+    }
+
+    pub(crate) fn context_origin(&self) -> Option<PlanContextOrigin> {
+        self.inner
+            .read()
+            .ok()
+            .map(|inner| inner.context_origin.clone())
+    }
+
+    pub(crate) fn accepts_context_origin(&self, origin: &PlanContextOrigin) -> bool {
+        self.inner
+            .read()
+            .is_ok_and(|inner| Arc::ptr_eq(&inner.context_origin.0, &origin.0))
+    }
+
+    /// Successful explicit model/effort intent supersedes an automatic role,
+    /// even when it selects the value already in use. Keep proposal identity,
+    /// review approval, prompt pins and the executor gate exactly as they are.
+    pub(crate) fn retire_model_role_ownership(&self) {
+        if let Ok(mut inner) = self.inner.write() {
+            inner.context_origin = PlanContextOrigin::default();
+        }
     }
 
     /// Enter planning. Returns the previous mode.
@@ -425,7 +455,7 @@ impl PlanState {
         inner.previous_model = None;
     }
 
-    /// Install plan-mode state reconstructed for a newly active Session.
+    /// Install plan-mode state reconstructed for a newly active Session or branch.
     ///
     /// Live proposal identity, prompt ownership and the pre-plan model must
     /// never cross a Session boundary. Neither PendingApproval nor Approved
@@ -434,6 +464,7 @@ impl PlanState {
     /// request a new submission, or explicitly exit planning.
     pub fn reset_for_session(&self, mode: PlanMode) {
         let mut inner = self.inner.write().expect("plan state lock");
+        inner.context_origin = PlanContextOrigin::default();
         inner.mode = match mode {
             PlanMode::PendingApproval | PlanMode::Approved => PlanMode::Planning,
             PlanMode::Off | PlanMode::Planning => mode,
@@ -529,6 +560,30 @@ mod tests {
         );
         assert!(state.approve_review(&another).is_none());
         assert!(state.pending_review().is_none());
+    }
+
+    #[test]
+    fn explicit_model_intent_retires_only_automatic_role_ownership() {
+        let (state, review) = review_fixture();
+        let origin = state.context_origin().unwrap();
+        let shared = state.clone();
+        shared.retire_model_role_ownership();
+        assert!(!state.accepts_context_origin(&origin));
+        let current = state.context_origin().unwrap();
+        assert!(shared.accepts_context_origin(&current));
+        assert_eq!(state.mode(), PlanMode::PendingApproval);
+        assert!(review.same_submission(&state.pending_review().unwrap()));
+        assert!(!state.allows_effects(ToolEffects::write()));
+        assert_eq!(
+            state.approve_review(&review).as_deref(),
+            Some(review.text())
+        );
+
+        shared.retire_model_role_ownership();
+        assert!(!state.accepts_context_origin(&current));
+        assert_eq!(state.mode(), PlanMode::Approved);
+        assert_eq!(state.approved_plan().as_deref(), Some(review.text()));
+        assert!(state.allows_effects(ToolEffects::write()));
     }
 
     #[test]

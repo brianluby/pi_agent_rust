@@ -132,7 +132,9 @@ impl JobScopeInvocation {
 
 impl std::fmt::Debug for JobScopeInvocation {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("JobScopeInvocation").finish_non_exhaustive()
+        formatter
+            .debug_struct("JobScopeInvocation")
+            .finish_non_exhaustive()
     }
 }
 
@@ -144,7 +146,9 @@ impl Drop for JobScopeInvocationInner {
     fn drop(&mut self) {
         // A zero snapshot also observes any earlier mark_unconfirmed on the
         // final owner's thread, so lost release evidence cannot disappear.
-        self.lifecycle.active_invocations.fetch_sub(1, Ordering::SeqCst);
+        self.lifecycle
+            .active_invocations
+            .fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -195,10 +199,12 @@ impl JobSessionScope {
         self.lifecycle.ensure_open()?;
         Ok(Arc::clone(
             hubs.entry(session_id.to_string()).or_insert_with(|| {
-                Arc::new(Mutex::new(crate::agent_hub::AgentHubRegistry::for_job_scope(
-                    session_id,
-                    Arc::clone(&self.lifecycle),
-                )))
+                Arc::new(Mutex::new(
+                    crate::agent_hub::AgentHubRegistry::for_job_scope(
+                        session_id,
+                        Arc::clone(&self.lifecycle),
+                    ),
+                ))
             }),
         ))
     }
@@ -280,7 +286,9 @@ impl JobSessionScope {
         self.lifecycle.ensure_open()?;
         self.lifecycle
             .active_invocations
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |active| active.checked_add(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
+                active.checked_add(1)
+            })
             .map_err(|_| {
                 Error::tool(
                     "jobs",
@@ -884,10 +892,20 @@ impl ArtifactSink {
     }
 
     fn seal(&mut self) {
-        // Dropping the file closes it and releases its live-budget lock. Do
-        // not put an unbounded filesystem flush on the process-reap and
-        // terminal-publication critical path.
-        drop(self.file.take());
+        // Explicitly unlock before closing so a concurrent sibling `fork()`
+        // that momentarily duplicated this open file description before
+        // `execve()` cannot keep the `flock(2)` live-budget reservation alive
+        // after `close(fd)`. Do not put an unbounded filesystem flush on the
+        // process-reap and terminal-publication critical path.
+        if let Some(file) = self.file.take() {
+            let _ = fs4::FileExt::unlock(&file);
+        }
+    }
+}
+
+impl Drop for ArtifactSink {
+    fn drop(&mut self) {
+        self.seal();
     }
 }
 
@@ -1790,11 +1808,23 @@ fn ensure_artifact_budget(jobs_dir: &Path, max_bytes: u64, max_entries: usize) -
     .map(|_| ())
 }
 
+#[derive(Debug)]
+struct ArtifactBudgetLock(std::fs::File);
+
+impl Drop for ArtifactBudgetLock {
+    fn drop(&mut self) {
+        // Explicitly unlock before closing so a concurrent sibling `fork()`
+        // that momentarily duplicated this open file description before
+        // `execve()` cannot hold `.artifact-budget.lock` past `drop()`.
+        let _ = fs4::FileExt::unlock(&self.0);
+    }
+}
+
 fn wait_for_artifact_budget_lock(
     lock: std::fs::File,
     checkpoint: impl Fn() -> Result<()>,
     timeout: Duration,
-) -> Result<std::fs::File> {
+) -> Result<ArtifactBudgetLock> {
     let started = Instant::now();
     loop {
         checkpoint()?;
@@ -1807,8 +1837,9 @@ fn wait_for_artifact_budget_lock(
         }
         match fs4::FileExt::try_lock(&lock) {
             Ok(()) => {
-                // The owner may have been cancelled while the OS granted the
-                // lock. Returning an error drops this handle and its lock.
+                // Wrap immediately so an error from `checkpoint()?` explicitly
+                // unlocks the open file description before closing.
+                let lock = ArtifactBudgetLock(lock);
                 checkpoint()?;
                 return Ok(lock);
             }
@@ -1831,7 +1862,7 @@ fn wait_for_artifact_budget_lock(
 fn acquire_artifact_budget_lock(
     jobs_dir: &Path,
     checkpoint: impl Fn() -> Result<()>,
-) -> Result<std::fs::File> {
+) -> Result<ArtifactBudgetLock> {
     checkpoint()?;
     let lock_path = jobs_dir.join(".artifact-budget.lock");
     let lock = rustix::fs::open(
@@ -1862,7 +1893,7 @@ fn acquire_artifact_budget_lock(
         ));
     }
     let lock = wait_for_artifact_budget_lock(lock, checkpoint, ARTIFACT_LOCK_WAIT_TIMEOUT)?;
-    let locked_identity = FileIdentity::of_open_file(&lock).map_err(|err| {
+    let locked_identity = FileIdentity::of_open_file(&lock.0).map_err(|err| {
         Error::tool(
             "bash",
             format!("Failed to re-inspect jobs artifact budget lock: {err}"),
@@ -1894,7 +1925,7 @@ fn acquire_artifact_budget_lock(
 fn acquire_artifact_budget_lock(
     jobs_dir: &Path,
     checkpoint: impl Fn() -> Result<()>,
-) -> Result<std::fs::File> {
+) -> Result<ArtifactBudgetLock> {
     checkpoint()?;
     let lock_path = jobs_dir.join(".artifact-budget.lock");
     let before = std::fs::symlink_metadata(&lock_path).ok();
@@ -1959,7 +1990,7 @@ fn acquire_artifact_budget_lock(
         ));
     }
     let lock = wait_for_artifact_budget_lock(lock, checkpoint, ARTIFACT_LOCK_WAIT_TIMEOUT)?;
-    let locked_identity = FileIdentity::of_open_file(&lock).map_err(|err| {
+    let locked_identity = FileIdentity::of_open_file(&lock.0).map_err(|err| {
         Error::tool(
             "bash",
             format!("Failed to re-inspect jobs artifact budget lock: {err}"),
@@ -2636,7 +2667,8 @@ fn spawn_managed(
     // path cannot create a child after its session begins closing.
     #[cfg(test)]
     invoke_before_os_spawn_hook(owner_session_id);
-    spawn_attempt.check()
+    spawn_attempt
+        .check()
         .map_err(|err| Error::tool("jobs", format!("{err}{cleanup_failure_context}")))?;
     check_shell_job_admission(&owner, &cancelled)
         .map_err(|err| Error::tool("jobs", format!("{err}{cleanup_failure_context}")))?;
@@ -4326,13 +4358,9 @@ fn request_cancel(owner_session_id: &str, id: &str) -> Result<JobWaitHandle> {
     let mut reg = registry()
         .lock()
         .map_err(|_| Error::tool("jobs", "jobs registry poisoned".to_string()))?;
-    let Some(job) = reg
-        .jobs
-        .get_mut(id)
-        .filter(|job| {
-            job.owner_session_id == owner_session_id && native_job_visible(job, hub.as_ref())
-        })
-    else {
+    let Some(job) = reg.jobs.get_mut(id).filter(|job| {
+        job.owner_session_id == owner_session_id && native_job_visible(job, hub.as_ref())
+    }) else {
         return Err(unknown_job_error(id));
     };
     if job.status.settled() || !job.process_live {
@@ -4640,10 +4668,7 @@ impl JobScopeShutdown {
         match futures::join!(jobs, children) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-            (Err(jobs), Err(children)) => Err(Error::tool(
-                "jobs",
-                format!("{jobs}; {children}"),
-            )),
+            (Err(jobs), Err(children)) => Err(Error::tool("jobs", format!("{jobs}; {children}"))),
         }
     }
 
@@ -8417,9 +8442,28 @@ mod tests {
             ensure_artifact_budget(root.path(), budget, 2).is_err(),
             "the outstanding writer must keep its reservation after publication"
         );
+        assert_eq!(
+            Arc::strong_count(&artifact),
+            1,
+            "settlement must detach the artifact sink so dropping the last writer closes the file"
+        );
         drop(artifact);
-        ensure_artifact_budget(root.path(), budget, 2)
-            .expect("releasing the last writer must admit the next job while history is retained");
+        // A sibling parallel test thread that called fork() while the artifact
+        // fd was open briefly inherits the flock(2) open file description until
+        // execve() closes CLOEXEC descriptors. Poll briefly so that OS window
+        // clears without weakening the synchronous leak check above.
+        let release_deadline = std::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            match ensure_artifact_budget(root.path(), budget, 2) {
+                Ok(()) => break,
+                Err(_) if std::time::Instant::now() < release_deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!(
+                    "releasing the last writer must admit the next job while history is retained: {error:?}"
+                ),
+            }
+        }
         assert_eq!(
             wait(TEST_SESSION_ID, &id, Duration::ZERO)
                 .expect("settled job still visible")
@@ -8433,6 +8477,54 @@ mod tests {
             .jobs
             .remove(&id);
         let _ = take_completion_notices(TEST_SESSION_ID);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_sink_and_budget_lock_unlock_even_with_duplicated_open_description() {
+        let root = tempfile::tempdir().expect("isolated flock dir");
+
+        // Dropping ArtifactSink must explicitly `LOCK_UN` the open file
+        // description so a duplicated descriptor (as from a concurrent sibling
+        // `fork()` before `execve()`) cannot hold the live-budget reservation.
+        let (artifact_path, artifact_file) =
+            create_job_artifact(root.path(), "job-dup-unlock").expect("create locked artifact");
+        let duplicated_artifact_fd = artifact_file.try_clone().expect("dup artifact fd");
+        let sink = ArtifactSink::new(artifact_file, MAX_ARTIFACT_BYTES);
+        let artifact_probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&artifact_path)
+            .expect("open artifact probe");
+        assert!(matches!(
+            fs4::FileExt::try_lock(&artifact_probe),
+            Err(fs4::TryLockError::WouldBlock)
+        ));
+        drop(sink);
+        fs4::FileExt::try_lock(&artifact_probe)
+            .expect("dropping ArtifactSink must unlock even while a dup fd remains open");
+        fs4::FileExt::unlock(&artifact_probe).expect("release artifact probe lock");
+        drop(duplicated_artifact_fd);
+
+        // Dropping ArtifactBudgetLock must likewise release `.artifact-budget.lock`
+        // even while a duplicated descriptor on the same open file description lives.
+        let budget_lock =
+            acquire_artifact_budget_lock(root.path(), || Ok(())).expect("acquire budget lock");
+        let duplicated_budget_fd = budget_lock.0.try_clone().expect("dup budget lock fd");
+        let budget_probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join(".artifact-budget.lock"))
+            .expect("open budget probe");
+        assert!(matches!(
+            fs4::FileExt::try_lock(&budget_probe),
+            Err(fs4::TryLockError::WouldBlock)
+        ));
+        drop(budget_lock);
+        fs4::FileExt::try_lock(&budget_probe)
+            .expect("dropping ArtifactBudgetLock must unlock even while a dup fd remains open");
+        fs4::FileExt::unlock(&budget_probe).expect("release budget probe lock");
+        drop(duplicated_budget_fd);
     }
 
     #[test]
@@ -8881,21 +8973,39 @@ mod tests {
         let invocation = scope.begin_invocation().unwrap();
         let process_owner = invocation.clone();
         let terminal_owner = invocation.clone();
-        assert_eq!(scope.lifecycle.active_invocations.load(Ordering::Acquire), 1);
+        assert_eq!(
+            scope.lifecycle.active_invocations.load(Ordering::Acquire),
+            1
+        );
         drop(invocation);
-        assert_eq!(scope.lifecycle.active_invocations.load(Ordering::Acquire), 1);
+        assert_eq!(
+            scope.lifecycle.active_invocations.load(Ordering::Acquire),
+            1
+        );
         let shutdown = scope.begin_shutdown().unwrap();
         let error = scope.begin_invocation().unwrap_err();
         assert!(error.to_string().contains("PI_JOBS_SCOPE_CLOSED"));
-        assert_eq!(scope.lifecycle.active_invocations.load(Ordering::Acquire), 1);
+        assert_eq!(
+            scope.lifecycle.active_invocations.load(Ordering::Acquire),
+            1
+        );
         drop(scope);
         futures::executor::block_on(async {
-            let error = shutdown.finish_children(Duration::from_millis(20)).await
+            let error = shutdown
+                .finish_children(Duration::from_millis(20))
+                .await
                 .expect_err("retained foreground resources cannot be certified as drained");
-            assert!(error.to_string().contains("PI_HUB_SCOPE_SHUTDOWN_INCOMPLETE"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("PI_HUB_SCOPE_SHUTDOWN_INCOMPLETE")
+            );
             drop(process_owner);
             let mut finish = Box::pin(shutdown.finish());
-            assert!(futures::poll!(&mut finish).is_pending(), "one resource owner still retains this admission");
+            assert!(
+                futures::poll!(&mut finish).is_pending(),
+                "one resource owner still retains this admission"
+            );
             drop(terminal_owner);
             finish.await.unwrap();
         });
@@ -8912,13 +9022,30 @@ mod tests {
         release_owner.mark_unconfirmed();
         drop(invocation);
         drop(release_owner);
-        assert_eq!(scope.lifecycle.active_invocations.load(Ordering::Acquire), 0);
+        assert_eq!(
+            scope.lifecycle.active_invocations.load(Ordering::Acquire),
+            0
+        );
         futures::executor::block_on(async {
             let error = shutdown.finish().await.unwrap_err();
-            assert!(error.to_string().contains("PI_JOBS_SCOPE_FOREGROUND_UNCONFIRMED"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("PI_JOBS_SCOPE_FOREGROUND_UNCONFIRMED")
+            );
             let retry = scope.begin_shutdown().unwrap().finish().await.unwrap_err();
-            assert!(retry.to_string().contains("PI_JOBS_SCOPE_FOREGROUND_UNCONFIRMED"), "retry cannot erase a lost release acknowledgement");
-            independent.begin_shutdown().unwrap().finish().await.unwrap();
+            assert!(
+                retry
+                    .to_string()
+                    .contains("PI_JOBS_SCOPE_FOREGROUND_UNCONFIRMED"),
+                "retry cannot erase a lost release acknowledgement"
+            );
+            independent
+                .begin_shutdown()
+                .unwrap()
+                .finish()
+                .await
+                .unwrap();
         });
     }
 
@@ -8964,10 +9091,19 @@ mod tests {
             let std::task::Poll::Ready(result) = futures::poll!(&mut resolution) else {
                 panic!("scope retirement must wake the original pending resolver");
             };
-            assert!(result.unwrap_err().to_string().contains("PI_JOBS_SCOPE_CLOSED"));
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("PI_JOBS_SCOPE_CLOSED")
+            );
             assert_eq!(dropped.load(Ordering::Acquire), 1);
             assert!(scope.session_id().await.is_err());
-            assert_eq!(started.load(Ordering::Acquire), 1, "late admission must not even start the resolver");
+            assert_eq!(
+                started.load(Ordering::Acquire),
+                1,
+                "late admission must not even start the resolver"
+            );
             scope.begin_shutdown().unwrap().finish().await.unwrap();
         });
     }
@@ -9004,20 +9140,33 @@ mod tests {
         let child = {
             let mut hub = hub.lock().unwrap();
             hub.set_dir_for_tests(root.path().to_path_buf());
-            hub.register("starting", "not yet owned by a native lease").unwrap()
+            hub.register("starting", "not yet owned by a native lease")
+                .unwrap()
         };
         futures::executor::block_on(async {
-            let held = hub.lock().unwrap();
-            let shutdown = scope.begin_shutdown().unwrap();
-            let mut signal = Box::pin(scope.wait_for_shutdown());
-            assert!(futures::poll!(&mut signal).is_ready(), "retirement is visible before the busy hub unlocks");
-            assert_eq!(held.get(&child.id).unwrap().status, crate::agent_hub::ChildStatus::Starting);
-            let mut finish = Box::pin(shutdown.finish());
-            assert!(futures::poll!(&mut finish).is_pending());
-            drop(held);
+            let finish = {
+                let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+                let held = hub.lock().unwrap();
+                let shutdown = scope.begin_shutdown().unwrap();
+                let mut signal = Box::pin(scope.wait_for_shutdown());
+                assert!(
+                    std::future::Future::poll(signal.as_mut(), &mut cx).is_ready(),
+                    "retirement is visible before the busy hub unlocks"
+                );
+                assert_eq!(
+                    held.get(&child.id).unwrap().status,
+                    crate::agent_hub::ChildStatus::Starting
+                );
+                let mut finish = Box::pin(shutdown.finish());
+                assert!(std::future::Future::poll(finish.as_mut(), &mut cx).is_pending());
+                finish
+            };
             finish.await.unwrap();
         });
-        assert_eq!(hub.lock().unwrap().get(&child.id).unwrap().status, crate::agent_hub::ChildStatus::Cancelled);
+        assert_eq!(
+            hub.lock().unwrap().get(&child.id).unwrap().status,
+            crate::agent_hub::ChildStatus::Cancelled
+        );
     }
 
     #[test]
@@ -9025,7 +9174,9 @@ mod tests {
         let _guard = process_test_guard();
         let root = tempfile::tempdir().unwrap();
         let scope = JobSessionScope::fixed("unreaped-native-process");
-        let hub = scope.agent_hub_for_session("unreaped-native-process").unwrap();
+        let hub = scope
+            .agent_hub_for_session("unreaped-native-process")
+            .unwrap();
         let child = {
             let mut hub = hub.lock().unwrap();
             hub.set_dir_for_tests(root.path().to_path_buf());
@@ -9035,12 +9186,20 @@ mod tests {
         };
         let shutdown = scope.begin_shutdown().unwrap();
         assert_eq!(hub.lock().unwrap().control_pid(&child.id), Some(123));
-        let error = futures::executor::block_on(shutdown.finish_children(Duration::from_millis(20)))
-            .expect_err("terminal status alone cannot prove process reap");
-        assert!(error.to_string().contains("PI_HUB_SCOPE_SHUTDOWN_INCOMPLETE"));
+        let error =
+            futures::executor::block_on(shutdown.finish_children(Duration::from_millis(20)))
+                .expect_err("terminal status alone cannot prove process reap");
+        assert!(
+            error
+                .to_string()
+                .contains("PI_HUB_SCOPE_SHUTDOWN_INCOMPLETE")
+        );
         {
             let mut hub = hub.lock().unwrap();
-            assert_eq!(hub.get(&child.id).unwrap().status, crate::agent_hub::ChildStatus::Cancelled);
+            assert_eq!(
+                hub.get(&child.id).unwrap().status,
+                crate::agent_hub::ChildStatus::Cancelled
+            );
             assert_eq!(hub.control_pid(&child.id), Some(123));
             assert!(hub.register("late", "must stay fenced").is_err());
             hub.mark_process_reaped(&child.id);
@@ -9101,9 +9260,9 @@ mod tests {
                 let _hub = crate::agent_hub::enter_registry(hub);
                 assert!(ShellJobAdmission::new(&owner).is_err());
             }
-            if let Some(pid) = rustix::process::Pid::from_raw(
-                i32::try_from(pid.load(Ordering::Acquire)).unwrap(),
-            ) {
+            if let Some(pid) =
+                rustix::process::Pid::from_raw(i32::try_from(pid.load(Ordering::Acquire)).unwrap())
+            {
                 assert!(
                     rustix::process::test_kill_process(pid).is_err(),
                     "a child created before the fence must be reaped before refusal"

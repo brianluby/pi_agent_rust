@@ -33,14 +33,14 @@
 //! resource-exceeding local catalog data is rejected instead of being emitted
 //! as a misleading fallback.
 //!
-//! ## Extending to non-OpenAI endpoints
+//! ## Native endpoints
 //!
-//! Providers that do not speak `/v1/models` (e.g. Google Gemini's
-//! `/v1beta/models?key=…`, Vertex AI, Bedrock listing APIs, Anthropic's
-//! `x-api-key` + `anthropic-version` flavoured `/v1/models`) can be added by
-//! branching inside [`fetch_live_models`] on the canonical provider id and
-//! supplying a bespoke request builder + JSON shape parser.  Keep the cache
-//! key + fallback paths unchanged; only the network call shape varies.
+//! Anthropic and Gemini discovery follow their native Models APIs with the same
+//! API-key and OAuth credential conventions as inference. All pages share a
+//! single request deadline and size budget.
+
+mod anthropic;
+mod gemini;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(any(unix, windows))]
@@ -67,13 +67,13 @@ use crate::models::FETCHED_MODELS_SCHEMA;
 use crate::models::{
     MAX_FETCHED_CATALOG_BYTES, MAX_FETCHED_MODEL_BYTES_PER_PROVIDER, MAX_FETCHED_MODEL_ID_BYTES,
     MAX_FETCHED_MODELS_PER_PROVIDER, MAX_FETCHED_PROVIDER_ID_BYTES, ModelCatalogProviderConfig,
-    ModelRegistry, PersistedFetchedCatalog, PersistedFetchedModel, PersistedFetchedProvider,
-    PreparedModelCatalogProviderConfig, canonicalize_model_id_for_provider, default_models_path,
-    effective_model_catalog_api_key, ensure_model_catalog_persistence_access, fetched_models_path,
-    is_safe_model_catalog_identifier, model_catalog_provider_route_shape,
-    model_catalog_route_fingerprint, model_catalog_route_is_persistable, normalized_registry_key,
-    parse_persisted_fetched_catalog, prepare_model_catalog_provider_config,
-    validate_persisted_fetched_catalog,
+    ModelRegistry, NativeModelCatalog, PersistedFetchedCatalog, PersistedFetchedModel,
+    PersistedFetchedProvider, PreparedModelCatalogProviderConfig,
+    canonicalize_model_id_for_provider, default_models_path, effective_model_catalog_api_key,
+    ensure_model_catalog_persistence_access, fetched_models_path, is_safe_model_catalog_identifier,
+    model_catalog_provider_route_shape, model_catalog_route_fingerprint,
+    model_catalog_route_is_persistable, normalized_registry_key, parse_persisted_fetched_catalog,
+    prepare_model_catalog_provider_config, validate_persisted_fetched_catalog,
 };
 use crate::provider::ServiceTier;
 use crate::provider_metadata::{canonical_provider_id, provider_routing_defaults};
@@ -296,11 +296,12 @@ fn custom_authorization_header(route: &ModelCatalogProviderConfig) -> Option<&st
 fn cache_key(provider: &str, api_key: &str, route: &ModelCatalogProviderConfig) -> String {
     let mut hasher = Sha256::new();
     let route_fingerprint = model_catalog_route_fingerprint(provider, route);
-    let transmitted_api_key = if route.auth_header && custom_authorization_header(route).is_none() {
-        api_key.trim()
-    } else {
-        ""
-    };
+    let transmitted_api_key =
+        if route.needs_catalog_credential(NativeModelCatalog::for_route(provider, &route.api)) {
+            api_key.trim()
+        } else {
+            ""
+        };
     for component in [
         b"pi.models.fetch-cache.v1".as_slice(),
         route_fingerprint.as_bytes(),
@@ -537,7 +538,7 @@ fn provider_model_catalog_route_is_configured_at_path(
     let Some((base_url, api)) = model_catalog_provider_route_shape(provider, models_path)? else {
         return Ok(false);
     };
-    Ok(openai_compat_models_url(&base_url, &api).is_some())
+    Ok(catalog_models_url(provider, &base_url, &api).is_some())
 }
 
 /// Resolve a provider's catalog route while leaving every unused credential
@@ -2174,7 +2175,7 @@ fn catalog_parent(path: &Path) -> &Path {
 /// JSON shape returned by an OpenAI-compatible `/v1/models` endpoint.
 #[derive(Debug, Deserialize)]
 struct OpenAiModelsResponse {
-    #[serde(deserialize_with = "deserialize_openai_model_rows")]
+    #[serde(deserialize_with = "deserialize_catalog_rows")]
     data: Vec<OpenAiModelRow>,
 }
 
@@ -2182,6 +2183,13 @@ struct OpenAiModelsResponse {
 struct OpenAiModelRow {
     #[serde(deserialize_with = "deserialize_live_model_id")]
     id: String,
+    // Morse's catalog includes image, audio and other non-chat endpoints. The
+    // generic OpenAI parser accepts arbitrary type metadata, but Morse model
+    // discovery must only expose IDs valid for Chat Completions.
+    #[serde(default, rename = "type")]
+    model_type: serde_json::Value,
+    #[serde(default)]
+    reasoning_efforts: serde_json::Value,
     #[serde(default)]
     supported_reasoning_levels: serde_json::Value,
     #[serde(default)]
@@ -2221,13 +2229,18 @@ impl OpenAiModelRow {
         (!tiers.is_empty() || advertised.is_empty()).then_some(tiers)
     }
 
-    fn reasoning_levels(&self) -> Option<DiscoveredReasoning> {
-        let advertised = self
-            .metadata
-            .get("supported_reasoning_levels")
-            .filter(|value| !value.is_null())
-            .unwrap_or(&self.supported_reasoning_levels)
-            .as_array()?;
+    fn reasoning_levels(&self, provider: &str) -> Option<DiscoveredReasoning> {
+        // Morse publishes reasoning_efforts at the top level, rather than the
+        // supported_reasoning_levels used by other compatible providers.
+        let advertised = if canonical_provider_id(provider) == Some("morse") {
+            &self.reasoning_efforts
+        } else {
+            self.metadata
+                .get("supported_reasoning_levels")
+                .filter(|value| !value.is_null())
+                .unwrap_or(&self.supported_reasoning_levels)
+        }
+        .as_array()?;
         if advertised.len() > MAX_ADVERTISED_REASONING_LEVELS {
             return None;
         }
@@ -2340,16 +2353,25 @@ where
     Ok(id.to_string())
 }
 
-fn deserialize_openai_model_rows<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<OpenAiModelRow>, D::Error>
+trait CatalogRow {
+    fn model_id(&self) -> &str;
+}
+
+impl CatalogRow for OpenAiModelRow {
+    fn model_id(&self) -> &str {
+        &self.id
+    }
+}
+
+fn deserialize_catalog_rows<'de, D, Row>(deserializer: D) -> std::result::Result<Vec<Row>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    Row: Deserialize<'de> + CatalogRow,
 {
-    struct RowsVisitor;
+    struct RowsVisitor<Row>(std::marker::PhantomData<Row>);
 
-    impl<'de> Visitor<'de> for RowsVisitor {
-        type Value = Vec<OpenAiModelRow>;
+    impl<'de, Row: Deserialize<'de> + CatalogRow> Visitor<'de> for RowsVisitor<Row> {
+        type Value = Vec<Row>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             formatter.write_str("a bounded sequence of provider model rows")
@@ -2365,14 +2387,14 @@ where
                     .min(MAX_FETCHED_MODELS_PER_PROVIDER),
             );
             let mut total_bytes = 0usize;
-            while let Some(model) = rows.next_element::<OpenAiModelRow>()? {
+            while let Some(model) = rows.next_element::<Row>()? {
                 if models.len() >= MAX_FETCHED_MODELS_PER_PROVIDER {
                     return Err(serde::de::Error::custom(format!(
                         "more than {MAX_FETCHED_MODELS_PER_PROVIDER} raw model rows"
                     )));
                 }
                 total_bytes = total_bytes
-                    .checked_add(model.id.len())
+                    .checked_add(model.model_id().len())
                     .ok_or_else(|| serde::de::Error::custom("provider model-ID size overflow"))?;
                 if total_bytes > MAX_FETCHED_MODEL_BYTES_PER_PROVIDER {
                     return Err(serde::de::Error::custom(format!(
@@ -2385,7 +2407,33 @@ where
         }
     }
 
-    deserializer.deserialize_seq(RowsVisitor)
+    deserializer.deserialize_seq(RowsVisitor(std::marker::PhantomData))
+}
+
+/// Morse exposes a public catalog at its built-in endpoint and an
+/// account-specific view when authenticated. Custom routes keep their
+/// configured authentication contract.
+fn catalog_bearer_token<'a>(
+    provider: &str,
+    api_key: &'a str,
+    route: &ModelCatalogProviderConfig,
+) -> Result<Option<&'a str>> {
+    if !route.auth_header || custom_authorization_header(route).is_some() {
+        return Ok(None);
+    }
+    if !api_key.trim().is_empty() {
+        return Ok(Some(api_key.trim()));
+    }
+    if provider.eq_ignore_ascii_case("morse")
+        && provider_routing_defaults("morse").is_some_and(|defaults| {
+            defaults.base_url == route.base_url && defaults.api == route.api
+        })
+    {
+        return Ok(None);
+    }
+    Err(Error::api(
+        "no api_key supplied; skipping live provider model fetch",
+    ))
 }
 
 async fn fetch_live_models(
@@ -2395,43 +2443,36 @@ async fn fetch_live_models(
 ) -> Result<DiscoveredModels> {
     let provider = validate_provider_id(provider)?;
     validate_route_headers(route)?;
-    let custom_authorization = custom_authorization_header(route);
-
-    if route.auth_header && custom_authorization.is_none() && api_key.trim().is_empty() {
-        return Err(Error::api(
-            "no api_key supplied; skipping live provider model fetch",
-        ));
-    }
-
-    let url = openai_compat_models_url(&route.base_url, &route.api).ok_or_else(|| {
+    let url = catalog_models_url(provider, &route.base_url, &route.api).ok_or_else(|| {
         Error::api(format!(
-            "provider {provider:?} is not configured with an OpenAI-compatible model catalog endpoint"
+            "provider {provider:?} has no supported model catalog endpoint"
         ))
     })?;
-
     let client = Client::new();
-    let mut request = client.get(&url).header("Accept", "application/json");
-    if route.auth_header && custom_authorization.is_none() {
-        request = request.try_header("Authorization", format!("Bearer {}", api_key.trim()))?;
-    }
-    for (name, value) in sorted_route_headers(route) {
-        if name.eq_ignore_ascii_case("Authorization") && value.trim().is_empty() {
-            continue;
+    let fetch = async {
+        if let Some(native) = NativeModelCatalog::for_route(provider, &route.api) {
+            return fetch_native_pages(native, &client, provider, api_key, route, &url).await;
         }
-        request = request.try_header(name, value)?;
-    }
-
-    let request_and_body = async move {
-        let response = request.send().await?;
-        let status = response.status();
-        let body = response.bytes_limited(MAX_FETCHED_CATALOG_BYTES).await?;
-        Ok::<_, Error>((status, body))
+        let mut request = client.get(&url).header("Accept", "application/json");
+        if let Some(token) = catalog_bearer_token(provider, api_key, route)? {
+            request = request.try_header("Authorization", format!("Bearer {token}"))?;
+        }
+        let body = read_catalog_page(
+            request,
+            provider,
+            api_key,
+            route,
+            &url,
+            MAX_FETCHED_CATALOG_BYTES,
+        )
+        .await?;
+        parse_openai_model_catalog(provider, decode_model_catalog_body(provider, &body)?)
     };
-    let result = if let Some(timeout) = effective_default_request_timeout(&url) {
+    if let Some(timeout) = effective_default_request_timeout(&url) {
         asupersync::time::timeout(
             asupersync::time::wall_now(),
             timeout,
-            Box::pin(request_and_body),
+            Box::pin(fetch),
         )
         .await
         .map_err(|_| {
@@ -2440,11 +2481,117 @@ async fn fetch_live_models(
             ))
         })?
     } else {
-        request_and_body.await
+        fetch.await
+    }
+}
+
+struct NativeCatalogPage {
+    models: Vec<String>,
+    cursor: Option<String>,
+    raw_count: usize,
+    raw_id_bytes: usize,
+}
+
+impl NativeCatalogPage {
+    fn from_rows<Row: CatalogRow>(
+        rows: Vec<Row>,
+        cursor: Option<String>,
+        eligible_id: impl Fn(Row) -> Option<String>,
+    ) -> Self {
+        Self {
+            raw_count: rows.len(),
+            raw_id_bytes: rows.iter().map(|row| row.model_id().len()).sum(),
+            models: rows.into_iter().filter_map(eligible_id).collect(),
+            cursor,
+        }
+    }
+}
+
+async fn fetch_native_pages(
+    native: NativeModelCatalog,
+    client: &Client,
+    provider: &str,
+    api_key: &str,
+    route: &ModelCatalogProviderConfig,
+    url: &str,
+) -> Result<DiscoveredModels> {
+    let mut base =
+        url::Url::parse(url).map_err(|_| Error::api("invalid native model catalog URL"))?;
+    let (page_size, cursor_key) = match native {
+        NativeModelCatalog::Anthropic => ("limit", "after_id"),
+        NativeModelCatalog::Gemini => ("pageSize", "pageToken"),
     };
-    let (status, body) = result?;
-    let body = decode_model_catalog_body(provider, &body)?;
+    base.query_pairs_mut().append_pair(page_size, "1000");
+    let mut next = base.clone();
+    let mut cursors = HashSet::new();
+    let mut ids = Vec::new();
+    let mut row_count = 0;
+    let mut id_bytes = 0;
+    let mut bytes_left = MAX_FETCHED_CATALOG_BYTES;
+    for _ in 0..64 {
+        let request = match native {
+            NativeModelCatalog::Anthropic => {
+                anthropic::catalog_request(client, &next, provider, api_key, route)?
+            }
+            NativeModelCatalog::Gemini => gemini::catalog_request(client, &next, api_key, route)?,
+        };
+        let body =
+            read_catalog_page(request, provider, api_key, route, next.as_str(), bytes_left).await?;
+        bytes_left -= body.len();
+        let body = decode_model_catalog_body(provider, &body)?;
+        let page = match native {
+            NativeModelCatalog::Anthropic => anthropic::parse_page(body)?,
+            NativeModelCatalog::Gemini => gemini::parse_page(body)?,
+        };
+        row_count += page.raw_count;
+        id_bytes += page.raw_id_bytes;
+        if row_count > MAX_FETCHED_MODELS_PER_PROVIDER
+            || id_bytes > MAX_FETCHED_MODEL_BYTES_PER_PROVIDER
+        {
+            return Err(Error::api(format!(
+                "{provider} model catalog exceeds the model-ID budget"
+            )));
+        }
+        ids.extend(page.models);
+        let Some(cursor) = page.cursor else {
+            return Ok(normalize_model_ids(provider, ids)?.into());
+        };
+        if !cursors.insert(cursor.clone()) {
+            return Err(Error::api(format!(
+                "{provider} model catalog repeated a pagination cursor"
+            )));
+        }
+        next = base.clone();
+        next.query_pairs_mut().append_pair(cursor_key, &cursor);
+    }
+    Err(Error::api(format!(
+        "{provider} model catalog exceeds the pagination limit"
+    )))
+}
+
+async fn read_catalog_page(
+    mut request: crate::http::client::RequestBuilder<'_>,
+    provider: &str,
+    api_key: &str,
+    route: &ModelCatalogProviderConfig,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    for (name, value) in sorted_route_headers(route) {
+        if value.trim().is_empty()
+            && (name.eq_ignore_ascii_case("Authorization")
+                || NativeModelCatalog::for_route(provider, &route.api)
+                    .is_some_and(|protocol| name.eq_ignore_ascii_case(protocol.key_header())))
+        {
+            continue;
+        }
+        request = request.try_header(name, value)?;
+    }
+    let response = request.send().await?;
+    let status = response.status();
+    let body = response.bytes_limited(max_bytes).await?;
     if !(200..300).contains(&status) {
+        let body = decode_model_catalog_body(provider, &body)?;
         let mut secrets = route
             .headers
             .values()
@@ -2453,13 +2600,13 @@ async fn fetch_live_models(
         secrets.push(api_key);
         let may_include_body =
             model_catalog_error_body_is_credential_free(provider, api_key, route);
-        let snippet = response_error_snippet(&url, body, &secrets, may_include_body);
+        let snippet = response_error_snippet(url, body, &secrets, may_include_body);
         return Err(Error::api(format!(
             "provider {provider:?} returned HTTP {status} from its model catalog endpoint: {snippet}"
         )));
     }
 
-    parse_openai_model_catalog(provider, body)
+    Ok(body)
 }
 
 fn parse_openai_model_catalog(provider: &str, body: &str) -> Result<DiscoveredModels> {
@@ -2475,15 +2622,25 @@ fn parse_openai_model_catalog(provider: &str, body: &str) -> Result<DiscoveredMo
         ))
     })?;
 
-    let models = normalize_model_ids(provider, parsed.data.iter().map(|row| row.id.clone()))
-        .map_err(|error| {
+    // Morse's /v1/models covers non-chat APIs too (image, search, speech,
+    // etc.). Only "chat" IDs can be used with Pi's Chat Completions route.
+    // Missing/unknown types fail closed for Morse; other providers retain
+    // their existing generic OpenAI catalog behavior.
+    let is_morse = canonical_provider_id(provider) == Some("morse");
+    let rows: Vec<_> = parsed
+        .data
+        .iter()
+        .filter(|row| !is_morse || row.model_type.as_str() == Some("chat"))
+        .collect();
+    let models =
+        normalize_model_ids(provider, rows.iter().map(|row| row.id.clone())).map_err(|error| {
             Error::api(format!(
                 "invalid /v1/models catalog for {provider:?}: {error}"
             ))
         })?;
     let mut tier_rows: HashMap<String, Option<Vec<ServiceTier>>> = HashMap::new();
     let mut conflicting_tier_ids = HashSet::new();
-    for row in &parsed.data {
+    for row in &rows {
         let (_, id) = normalized_registry_key(provider, &row.id);
         let tiers = row.service_tiers();
         if let Some(existing) = tier_rows.get(&id) {
@@ -2501,8 +2658,8 @@ fn parse_openai_model_catalog(provider: &str, body: &str) -> Result<DiscoveredMo
         .collect();
     let mut reasoning_levels = ReasoningCatalog::new();
     let mut conflicting_ids = HashSet::new();
-    for row in parsed.data {
-        let Some(levels) = row.reasoning_levels() else {
+    for row in rows {
+        let Some(levels) = row.reasoning_levels(provider) else {
             continue;
         };
         let (_, id) = normalized_registry_key(provider, &row.id);
@@ -2606,6 +2763,16 @@ fn model_catalog_error_body_is_credential_free(
         })
 }
 
+fn catalog_models_url(provider: &str, base_url: &str, api: &str) -> Option<String> {
+    match NativeModelCatalog::for_route(provider, api) {
+        Some(NativeModelCatalog::Anthropic) => {
+            anthropic::models_url(base_url).map(|url| url.to_string())
+        }
+        Some(NativeModelCatalog::Gemini) => gemini::models_url(base_url).map(|url| url.to_string()),
+        None => openai_compat_models_url(base_url, api),
+    }
+}
+
 /// Derive an OpenAI-compatible `/v1/models` URL from a provider's routing
 /// defaults.  Returns `None` for endpoints whose `base_url` does not look
 /// like an OpenAI-compatible root (e.g. Anthropic's `…/v1/messages` or
@@ -2656,6 +2823,30 @@ mod tests {
             headers: HashMap::new(),
             auth_header: defaults.auth_header,
         }
+    }
+
+    #[test]
+    fn morse_catalog_allows_public_and_account_specific_discovery() {
+        let mut route = built_in_route("morse");
+        assert!(
+            route.auth_header,
+            "inference still needs a bearer credential"
+        );
+        assert_eq!(
+            openai_compat_models_url(&route.base_url, &route.api).as_deref(),
+            Some("https://inference.trymorse.ai/v1/models")
+        );
+        assert_eq!(catalog_bearer_token("morse", "", &route).unwrap(), None);
+        assert_eq!(
+            catalog_bearer_token("MORSE", " account-key ", &route).unwrap(),
+            Some("account-key")
+        );
+        route.base_url = "https://custom.example/v1".to_string();
+        assert!(catalog_bearer_token("morse", "", &route).is_err());
+        route
+            .headers
+            .insert("Authorization".to_string(), "custom".to_string());
+        assert_eq!(catalog_bearer_token("morse", "", &route).unwrap(), None);
     }
 
     fn test_catalog_route(base_url: &str) -> ModelCatalogProviderConfig {
@@ -3370,6 +3561,34 @@ mod tests {
 
     #[test]
     fn cache_key_canonicalizes_providers_and_isolates_credentials() {
+        let mut google = built_in_route("google");
+        assert_eq!(
+            cache_key("google", "one", &google),
+            cache_key("gemini", "one", &google)
+        );
+        assert_ne!(
+            cache_key("google", "one", &google),
+            cache_key("google", "two", &google)
+        );
+        google
+            .headers
+            .insert("X-Goog-Api-Key".to_owned(), "custom-key".to_owned());
+        assert_eq!(
+            cache_key("google", "one", &google),
+            cache_key("google", "two", &google)
+        );
+        let mut native = built_in_route("anthropic");
+        assert_ne!(
+            cache_key("anthropic", "account-a", &native),
+            cache_key("anthropic", "account-b", &native)
+        );
+        native
+            .headers
+            .insert("X-Api-Key".to_string(), "route-owned".to_string());
+        assert_eq!(
+            cache_key("anthropic", "account-a", &native),
+            cache_key("anthropic", "account-b", &native)
+        );
         let openai = built_in_route("openai");
         let first = cache_key("OpenAI", "credential-a", &openai);
         assert_eq!(first, cache_key("openai", "credential-a", &openai));
@@ -3972,6 +4191,41 @@ mod tests {
         )
         .expect_err("duplicate response keys must not select an attacker-controlled value");
         assert!(error.to_string().contains("duplicate field"), "{error}");
+    }
+
+    #[test]
+    fn morse_catalog_only_discovers_chat_models_and_their_reasoning_efforts() {
+        // This provider exposes more than chat completions at /v1/models.
+        // An image/search ID must never be presented as an executable chat ID.
+        let body = r#"{"object":"list","data":[
+            {"id":"z-ai/glm-5.3","type":"chat","reasoning_efforts":["none","low","high","max"]},
+            {"id":"qwen/qwen3-coder","type":"chat","reasoning_efforts":[]},
+            {"id":"image-model","type":"image","reasoning_efforts":["high"]},
+            {"id":"search-model","type":"search"},
+            {"id":"speech-model","type":"speech"},
+            {"id":"missing-type"},
+            {"id":"unknown-type","type":"future"}
+        ]}"#;
+        let morse = parse_openai_model_catalog("morse", body).expect("Morse catalog");
+        assert_eq!(morse.models, vec!["qwen/qwen3-coder", "z-ai/glm-5.3"]);
+        assert_eq!(
+            morse.reasoning_levels["z-ai/glm-5.3"].levels,
+            vec![
+                ThinkingLevel::Off,
+                ThinkingLevel::Low,
+                ThinkingLevel::High,
+                ThinkingLevel::Max
+            ]
+        );
+        assert!(!morse.reasoning_levels.contains_key("image-model"));
+        assert!(!morse.reasoning_levels.contains_key("qwen/qwen3-coder"));
+
+        // Generic OpenAI-compatible providers do not promise a "type" field;
+        // retain their previous acceptance and reasoning metadata rules.
+        let generic = parse_openai_model_catalog("openai", body).expect("generic catalog");
+        assert!(generic.models.iter().any(|id| id == "image-model"));
+        assert!(generic.models.iter().any(|id| id == "missing-type"));
+        assert!(generic.reasoning_levels.is_empty());
     }
 
     #[test]

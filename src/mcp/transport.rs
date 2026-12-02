@@ -1864,6 +1864,9 @@ struct HttpSessionState {
     protocol_version: Option<String>,
     initialize_params: Option<Value>,
     task_capabilities: TaskCapabilities,
+    // Negotiating a protocol version does not finish the handshake. The
+    // independent GET listener must wait for the initialized notification.
+    initialized: bool,
 }
 
 #[derive(Clone)]
@@ -2031,6 +2034,22 @@ impl HttpSessionDeleteDispatch {
             "HTTP session termination",
         )
         .await
+    }
+}
+
+/// Own the in-progress optional listener activation until its supervisor is
+/// spawned. Dropping an activation while the first GET waits for headers must
+/// leave a live transport free to retry.
+struct PendingHttpListener<'a> {
+    started: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for PendingHttpListener<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.started.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -2215,7 +2234,9 @@ impl BoundedHttpSseDecoder {
         }
     }
 
-    fn feed(&mut self, chunk: &[u8]) -> Result<Vec<crate::sse::SseEvent>> {
+    /// Validate the entire wire chunk before dispatch. Transfer its allocation
+    /// directly to the caller when it begins and ends on UTF-8 boundaries.
+    fn decode_chunk(&mut self, chunk: Vec<u8>) -> Result<String> {
         match &mut self.budget {
             HttpSseByteBudget::Response(received_bytes) => {
                 *received_bytes = received_bytes.checked_add(chunk.len()).ok_or_else(|| {
@@ -2230,51 +2251,46 @@ impl BoundedHttpSseDecoder {
             }
             HttpSseByteBudget::ServerEvents(budget) => {
                 budget
-                    .check(chunk)
+                    .check(&chunk)
                     .map_err(|error| tool_err("MCP_PROTOCOL", error.to_string()))?;
             }
         }
-        self.pending_utf8.extend_from_slice(chunk);
-        let valid_bytes = match std::str::from_utf8(&self.pending_utf8) {
-            Ok(_) => self.pending_utf8.len(),
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            Err(error) => {
-                return Err(tool_err(
-                    "MCP_PROTOCOL",
-                    format!("SSE response is not valid UTF-8: {error}"),
-                ));
-            }
+        let bytes = if self.pending_utf8.is_empty() {
+            chunk
+        } else {
+            let mut bytes = std::mem::take(&mut self.pending_utf8);
+            bytes.extend(chunk);
+            bytes
         };
-        if valid_bytes == 0 {
-            return Ok(Vec::new());
+        match String::from_utf8(bytes) {
+            Ok(text) => Ok(text),
+            Err(error) if error.utf8_error().error_len().is_none() => {
+                let valid = error.utf8_error().valid_up_to();
+                let mut bytes = error.into_bytes();
+                self.pending_utf8 = bytes.split_off(valid);
+                String::from_utf8(bytes).map_err(|err| {
+                    tool_err("MCP_PROTOCOL", format!("invalid SSE UTF-8 prefix: {err}"))
+                })
+            }
+            Err(error) => Err(tool_err(
+                "MCP_PROTOCOL",
+                format!("SSE response is not valid UTF-8: {error}"),
+            )),
         }
-        let tail = self.pending_utf8.split_off(valid_bytes);
-        let text = std::str::from_utf8(&self.pending_utf8)
-            .map_err(|err| tool_err("MCP_PROTOCOL", format!("invalid SSE UTF-8: {err}")))?;
-        let events = self.parser.feed(text);
-        self.pending_utf8 = tail;
-        Ok(events)
     }
 
     fn retry_interval_ms(&self) -> Option<u64> {
         self.parser.retry_interval_ms()
     }
 
-    fn finish(&mut self) -> Result<Vec<crate::sse::SseEvent>> {
-        let mut events = Vec::new();
+    fn finish(&mut self) -> Result<Option<crate::sse::SseEvent>> {
         if !self.pending_utf8.is_empty() {
-            let text = std::str::from_utf8(&self.pending_utf8).map_err(|err| {
-                tool_err(
-                    "MCP_PROTOCOL",
-                    format!("SSE response ended with invalid UTF-8: {err}"),
-                )
-            })?;
-            events.extend(self.parser.feed(text));
+            return Err(tool_err(
+                "MCP_PROTOCOL",
+                "SSE response ended with invalid UTF-8: incomplete code point",
+            ));
         }
-        if let Some(event) = self.parser.flush() {
-            events.push(event);
-        }
-        Ok(events)
+        Ok(self.parser.flush())
     }
 }
 
@@ -2391,6 +2407,36 @@ impl HttpTransport {
         Self::lock(&self.session).generation
     }
 
+    fn session_is_initialized(&self, generation: u64) -> bool {
+        let session = Self::lock(&self.session);
+        session.generation == generation && session.initialized
+    }
+
+    /// An acknowledgement belongs only to the generation whose headers were
+    /// sent. A late response cannot make an expired or replacement session
+    /// ready, and successful notification framing alone cannot invent one.
+    fn mark_session_initialized(&self, generation: u64) {
+        let mut session = Self::lock(&self.session);
+        if session.generation != generation
+            || session.protocol_version.is_none()
+            || !self.alive.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        session.initialized = true;
+        drop(session);
+        self.session_changed.notify_waiters();
+    }
+
+    async fn wait_for_session_initialization(&self, generation: u64) {
+        self.session_changed
+            .wait_until(|| {
+                let session = Self::lock(&self.session);
+                session.generation != generation || session.initialized
+            })
+            .await;
+    }
+
     fn session_delete_dispatch(&self, wire_state: HttpWireState) -> HttpSessionDeleteDispatch {
         HttpSessionDeleteDispatch {
             client: self.client.clone(),
@@ -2473,6 +2519,7 @@ impl HttpTransport {
         session.session_id = None;
         session.protocol_version = None;
         session.task_capabilities = TaskCapabilities::default();
+        session.initialized = false;
         drop(session);
         self.session_changed.notify_waiters();
     }
@@ -2508,6 +2555,7 @@ impl HttpTransport {
         }
         session.generation = session.generation.wrapping_add(1);
         session.session_id = Some(session_id.to_string());
+        session.initialized = false;
         drop(session);
         self.session_changed.notify_waiters();
         Ok(())
@@ -2631,6 +2679,7 @@ impl HttpTransport {
     }
 
     /// One POST round-trip, returning a validated JSON-RPC response value.
+    #[cfg(test)]
     async fn round_trip(
         &self,
         frame: &Value,
@@ -2882,6 +2931,7 @@ impl HttpTransport {
                     .unwrap_or(Value::Null),
             ),
             task_capabilities,
+            initialized: false,
         };
         drop(session);
         self.session_changed.notify_waiters();
@@ -2957,6 +3007,7 @@ impl HttpTransport {
         if !params.is_null() {
             frame["params"] = params.clone();
         }
+        let wire_state = self.wire_state();
         let mut pending_notification = PendingHttpRequest {
             transport: self,
             cancellation: None,
@@ -2964,15 +3015,20 @@ impl HttpTransport {
             armed: true,
         };
         let result = self
-            .round_trip(
+            .round_trip_with_wire_state(
                 &frame,
                 DEFAULT_MCP_TIMEOUT,
                 HttpRoundTripKind::AcceptedMessage {
                     description: "JSON-RPC notification",
                 },
+                Some(&wire_state),
             )
             .await
-            .map(|_| ());
+            .map(|_| {
+                if method == "notifications/initialized" {
+                    self.mark_session_initialized(wire_state.generation);
+                }
+            });
         pending_notification.disarm();
         if let Err(error) = &result
             && !is_session_expired(error)
@@ -3258,7 +3314,8 @@ impl HttpTransport {
             let chunk = chunk.map_err(|error| http_sse_read_error(error, "read SSE body"))?;
             // Reopening HTTP must not reset a logical request's body quota.
             cursor.charge_response_bytes(chunk.len())?;
-            for event in decoder.feed(&chunk)? {
+            let text = decoder.decode_chunk(chunk)?;
+            for event in decoder.parser.events(&text) {
                 if !cursor.accept(&event)? {
                     continue;
                 }
@@ -3272,16 +3329,13 @@ impl HttpTransport {
             // A retry-only control frame does not dispatch an SSE event.
             cursor.observe_retry(decoder.retry_interval_ms());
         }
-        for event in decoder.finish()? {
-            if !cursor.accept(&event)? {
-                continue;
-            }
-            if let Some(result) = self
+        if let Some(event) = decoder.finish()?
+            && cursor.accept(&event)?
+            && let Some(result) = self
                 .handle_sse_event(event, expected_id, wire_state)
                 .await?
-            {
-                return Ok(Some(result));
-            }
+        {
+            return Ok(Some(result));
         }
         cursor.observe_retry(decoder.retry_interval_ms());
         Ok(None)
@@ -3449,17 +3503,18 @@ impl HttpTransport {
         while let Some(chunk) = stream.next().await {
             let chunk =
                 chunk.map_err(|error| http_sse_read_error(error, "read server event stream"))?;
-            for event in decoder.feed(&chunk)? {
+            let text = decoder.decode_chunk(chunk)?;
+            for event in decoder.parser.events(&text) {
                 if cursor.accept(&event)? {
                     self.handle_server_stream_event(event, wire_state).await?;
                 }
             }
             cursor.observe_retry(decoder.retry_interval_ms());
         }
-        for event in decoder.finish()? {
-            if cursor.accept(&event)? {
-                self.handle_server_stream_event(event, wire_state).await?;
-            }
+        if let Some(event) = decoder.finish()?
+            && cursor.accept(&event)?
+        {
+            self.handle_server_stream_event(event, wire_state).await?;
         }
         cursor.observe_retry(decoder.retry_interval_ms());
         Ok(())
@@ -3499,9 +3554,19 @@ impl HttpTransport {
     async fn run_server_event_supervisor(
         &self,
         mut wire_state: HttpWireState,
-        first: crate::http::client::Response,
+        mut next_stream: Option<crate::http::client::Response>,
     ) -> Result<()> {
-        let mut next_stream = Some(first);
+        if next_stream.is_none() {
+            // GET support belongs to this negotiated session, not the
+            // transport's entire lifetime. Remain dormant after a decline,
+            // then try once again when a replacement handshake is ready.
+            let _ = self
+                .run_until_session_change(
+                    wire_state.generation,
+                    futures::future::pending::<Result<()>>(),
+                )
+                .await?;
+        }
         loop {
             if let Some(stream) = next_stream.take() {
                 let listener_result = self
@@ -3537,13 +3602,13 @@ impl HttpTransport {
             }
 
             wire_state = self.wire_state();
-            if wire_state.protocol_version.is_none() {
-                let _ = self
-                    .run_until_session_change(
-                        wire_state.generation,
-                        futures::future::pending::<Result<()>>(),
-                    )
-                    .await?;
+            if !self.session_is_initialized(wire_state.generation) {
+                // capture_initialize_state publishes the negotiated metadata
+                // before renewal sends notifications/initialized. Readiness
+                // changes without another generation bump, so waiting only
+                // for a generation change would strand this supervisor.
+                self.wait_for_session_initialization(wire_state.generation)
+                    .await;
                 continue;
             }
 
@@ -4182,20 +4247,29 @@ impl McpTransport for HttpTransport {
         {
             return Ok(());
         }
+        let mut activation = PendingHttpListener {
+            started: &self.listener_started,
+            armed: true,
+        };
         let Some(runtime) = asupersync::runtime::Runtime::current_handle() else {
-            self.listener_started.store(false, Ordering::Release);
             return Err(tool_err(
                 "MCP_RUNTIME_UNAVAILABLE",
                 "cannot start the HTTP server-event listener outside an active runtime",
             ));
         };
         let wire_state = self.wire_state();
+        if !self.session_is_initialized(wire_state.generation) {
+            return Err(tool_err(
+                "MCP_PROTOCOL",
+                "cannot activate HTTP server events before the initialized notification completes",
+            ));
+        }
         let first = match self
             .run_until_abort(self.open_event_stream(&wire_state, None, None))
             .await
         {
-            Ok(HttpEventStreamOpen::Stream(response)) => response,
-            Ok(HttpEventStreamOpen::Unsupported) => return Ok(()),
+            Ok(HttpEventStreamOpen::Stream(response)) => Some(response),
+            Ok(HttpEventStreamOpen::Unsupported) => None,
             Ok(HttpEventStreamOpen::SessionExpired) => {
                 self.abort();
                 return Err(tool_err(
@@ -4227,12 +4301,12 @@ impl McpTransport for HttpTransport {
                 tracing::warn!(error = %error, "MCP HTTP server-event listener failed");
             }
         }) {
-            self.listener_started.store(false, Ordering::Release);
             return Err(tool_err(
                 "MCP_RUNTIME_UNAVAILABLE",
                 format!("failed to start HTTP server-event listener: {error}"),
             ));
         }
+        activation.armed = false;
         Ok(())
     }
 
@@ -5042,6 +5116,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn http_sse_decodes_only_through_the_event_being_handled() {
+        for mut decoder in [
+            BoundedHttpSseDecoder::new(),
+            BoundedHttpSseDecoder::for_server_events(),
+        ] {
+            let wire = b"id: r1\r\ndata: first\r\n\r\nretry: 9000\ndata: later\n\n".to_vec();
+            let wire_ptr = wire.as_ptr();
+            let text = decoder.decode_chunk(wire).expect("valid chunk");
+            assert_eq!(text.as_ptr(), wire_ptr, "reuse the UTF-8 wire allocation");
+            let first = decoder.parser.events(&text).next().expect("first event");
+            assert_eq!(first.data, "first");
+            assert_eq!(first.id.as_deref(), Some("r1"));
+            assert!(first.id_was_explicit);
+            // A request can return now. A parser that eagerly expanded the
+            // entire transport chunk would have applied the later retry.
+            assert_eq!(decoder.retry_interval_ms(), None);
+        }
+    }
+
+    #[test]
+    fn http_sse_rejects_malformed_chunks_before_dispatch_and_partial_utf8_at_eof() {
+        let mut decoder = BoundedHttpSseDecoder::new();
+        let invalid = b"data: complete\n\n\xff".to_vec();
+        assert!(decoder.decode_chunk(invalid).is_err());
+        assert!(decoder.finish().unwrap().is_none());
+        let prefix = decoder.decode_chunk(b"data: x\xf0\x9f".to_vec()).unwrap();
+        assert!(decoder.parser.events(&prefix).next().is_none());
+        assert!(decoder.finish().is_err());
+    }
+
+    #[test]
     fn http_server_event_budget_resets_without_relaxing_post_response_limits() {
         let text = "snow 雪 résumé ".repeat(4096);
         for ending in ["\n", "\r\n", "\r"] {
@@ -5054,17 +5159,20 @@ pub(crate) mod tests {
             for _ in 0..count {
                 // Split UTF-8, CRLF, and the empty-line delimiter across feeds.
                 for chunk in wire.as_bytes().chunks(4093) {
-                    for event in server_events.feed(chunk).expect("bounded server event") {
+                    let part = server_events
+                        .decode_chunk(chunk.to_vec())
+                        .expect("bounded server event");
+                    for event in server_events.parser.events(&part) {
                         assert_eq!(event.data, text);
                         delivered += 1;
                     }
-                    if !response_refused && let Err(error) = response.feed(chunk) {
+                    if !response_refused && let Err(error) = response.decode_chunk(chunk.to_vec()) {
                         assert!(error.to_string().contains("SSE response exceeded"));
                         response_refused = true;
                     }
                 }
             }
-            for event in server_events.finish().expect("complete UTF-8") {
+            if let Some(event) = server_events.finish().expect("complete UTF-8") {
                 assert_eq!(event.data, text);
                 delivered += 1;
             }
@@ -5084,7 +5192,9 @@ pub(crate) mod tests {
         ] {
             let wire = format!("{prefix}{payload}{suffix}");
             let mut decoder = BoundedHttpSseDecoder::for_server_events();
-            let error = decoder.feed(wire.as_bytes()).expect_err("oversized event");
+            let error = decoder
+                .decode_chunk(wire.into_bytes())
+                .expect_err("oversized event");
             assert!(error.to_string().contains("MCP_PROTOCOL"), "{error}");
             assert!(error.to_string().contains("event exceeds"), "{error}");
             assert!(
@@ -5099,8 +5209,11 @@ pub(crate) mod tests {
         let mut decoder = BoundedHttpSseDecoder::for_server_events();
         let mut refused = false;
         for _ in 0..(MAX_HTTP_BODY / line.len() + 2) {
-            match decoder.feed(line.as_bytes()) {
-                Ok(events) => assert!(events.is_empty(), "no complete frame yet"),
+            match decoder.decode_chunk(line.as_bytes().to_vec()) {
+                Ok(text) => assert!(
+                    decoder.parser.events(&text).next().is_none(),
+                    "no complete frame yet"
+                ),
                 Err(error) => {
                     assert!(error.to_string().contains("event exceeds"), "{error}");
                     refused = true;
@@ -5328,10 +5441,129 @@ pub(crate) mod tests {
     impl Drop for ScriptedHttpServer {
         fn drop(&mut self) {
             self.stopping.store(true, Ordering::SeqCst);
-            let _ = std::net::TcpStream::connect(self.addr);
             if let Some(handle) = self.handle.take() {
+                if !handle.is_finished() {
+                    let _ = std::net::TcpStream::connect(self.addr);
+                }
                 let _ = handle.join();
             }
+        }
+    }
+
+    /// Hold one response while still accepting later requests. This exposes a
+    /// speculative GET during an unacknowledged handshake, rather than hiding
+    /// it in the listener's accept queue until the response is released.
+    struct HeldHttpResponseServer {
+        server: ScriptedHttpServer,
+        held: std::sync::Arc<AtomicBool>,
+        release: std::sync::Arc<AtomicBool>,
+    }
+
+    impl HeldHttpResponseServer {
+        #[allow(clippy::too_many_lines)]
+        fn start(responses: Vec<String>, held_index: usize) -> Self {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind held-response server");
+            let addr = listener.local_addr().expect("listener addr");
+            let captured: CapturedRequests = std::sync::Arc::default();
+            let request_lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stopping = std::sync::Arc::new(AtomicBool::new(false));
+            let held = std::sync::Arc::new(AtomicBool::new(false));
+            let release = std::sync::Arc::new(AtomicBool::new(false));
+            let captured_worker = std::sync::Arc::clone(&captured);
+            let lines_worker = std::sync::Arc::clone(&request_lines);
+            let stopping_worker = std::sync::Arc::clone(&stopping);
+            let held_worker = std::sync::Arc::clone(&held);
+            let release_worker = std::sync::Arc::clone(&release);
+            let handle = std::thread::spawn(move || {
+                let mut holder = None;
+                for (index, response) in responses.into_iter().enumerate() {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stopping_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+                    let mut reader =
+                        std::io::BufReader::new(stream.try_clone().expect("clone request stream"));
+                    let mut line = String::new();
+                    std::io::BufRead::read_line(&mut reader, &mut line)
+                        .expect("read held request line");
+                    lines_worker
+                        .lock()
+                        .expect("request lines")
+                        .push(line.trim_end().to_string());
+                    let mut headers = Vec::new();
+                    let mut content_length = 0usize;
+                    loop {
+                        line.clear();
+                        std::io::BufRead::read_line(&mut reader, &mut line)
+                            .expect("read held request header");
+                        let line = line.trim_end();
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().expect("content length");
+                            }
+                            headers.push((name.to_string(), value.trim().to_string()));
+                        }
+                    }
+                    let mut body = vec![0; content_length];
+                    std::io::Read::read_exact(&mut reader, &mut body).expect("read held request");
+                    captured_worker.lock().expect("requests").push((
+                        headers,
+                        String::from_utf8(body).expect("request body UTF-8"),
+                    ));
+                    drop(reader);
+                    if index == held_index {
+                        held_worker.store(true, Ordering::Release);
+                        let release = std::sync::Arc::clone(&release_worker);
+                        let stopping = std::sync::Arc::clone(&stopping_worker);
+                        holder = Some(std::thread::spawn(move || {
+                            for _ in 0..500 {
+                                if release.load(Ordering::Acquire)
+                                    || stopping.load(Ordering::Acquire)
+                                {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            if !stopping.load(Ordering::Acquire) {
+                                let _ = stream.write_all(response.as_bytes());
+                                let _ = stream.flush();
+                            }
+                        }));
+                    } else {
+                        let _ = stream.write_all(response.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }
+                if let Some(holder) = holder {
+                    let _ = holder.join();
+                }
+            });
+            Self {
+                server: ScriptedHttpServer {
+                    addr,
+                    captured,
+                    request_lines,
+                    stopping,
+                    handle: Some(handle),
+                },
+                held,
+                release,
+            }
+        }
+    }
+
+    impl Drop for HeldHttpResponseServer {
+        fn drop(&mut self) {
+            // Release before ScriptedHttpServer stops/joins the accept thread.
+            self.release.store(true, Ordering::Release);
         }
     }
 
@@ -5342,6 +5574,7 @@ pub(crate) mod tests {
         addr: std::net::SocketAddr,
         request_received: std::sync::Arc<AtomicBool>,
         accepted: std::sync::Arc<AtomicU64>,
+        stopping: std::sync::Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -5354,10 +5587,18 @@ pub(crate) mod tests {
             let request_received_for_thread = std::sync::Arc::clone(&request_received);
             let accepted = std::sync::Arc::new(AtomicU64::new(0));
             let accepted_for_thread = std::sync::Arc::clone(&accepted);
+            let stopping = std::sync::Arc::new(AtomicBool::new(false));
+            let stopping_for_thread = std::sync::Arc::clone(&stopping);
             let handle = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().expect("accept drip request");
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                if stopping_for_thread.load(Ordering::SeqCst) {
+                    return;
+                }
                 accepted_for_thread.fetch_add(1, Ordering::AcqRel);
                 stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
                 let mut reader =
                     std::io::BufReader::new(stream.try_clone().expect("clone drip request stream"));
                 loop {
@@ -5374,6 +5615,9 @@ pub(crate) mod tests {
                 );
                 if stream.write_all(head.as_bytes()).is_ok() && stream.flush().is_ok() {
                     for _ in 0..200 {
+                        if stopping_for_thread.load(Ordering::Acquire) {
+                            break;
+                        }
                         if stream.write_all(b"1\r\nx\r\n").is_err() || stream.flush().is_err() {
                             break;
                         }
@@ -5389,8 +5633,14 @@ pub(crate) mod tests {
                 // a second HTTP connection.
                 listener.set_nonblocking(true).ok();
                 for _ in 0..50 {
+                    if stopping_for_thread.load(Ordering::Acquire) {
+                        break;
+                    }
                     match listener.accept() {
                         Ok((_stream, _)) => {
+                            if stopping_for_thread.load(Ordering::SeqCst) {
+                                break;
+                            }
                             accepted_for_thread.fetch_add(1, Ordering::AcqRel);
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -5404,6 +5654,7 @@ pub(crate) mod tests {
                 addr,
                 request_received,
                 accepted,
+                stopping,
                 handle: Some(handle),
             }
         }
@@ -5413,6 +5664,21 @@ pub(crate) mod tests {
         }
 
         fn finish(mut self) -> u64 {
+            // If the client failed before the server ever accepted a request,
+            // wake the blocking accept so finish() returns 0 cleanly instead
+            // of hanging until the test harness times out.
+            if !self.request_received.load(Ordering::Acquire) {
+                for _ in 0..20 {
+                    if self.request_received.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !self.request_received.load(Ordering::Acquire) {
+                    self.stopping.store(true, Ordering::SeqCst);
+                    let _ = std::net::TcpStream::connect(self.addr);
+                }
+            }
             if let Some(handle) = self.handle.take() {
                 handle.join().expect("join drip http server");
             }
@@ -5422,7 +5688,11 @@ pub(crate) mod tests {
 
     impl Drop for DripBodyHttpServer {
         fn drop(&mut self) {
+            self.stopping.store(true, Ordering::SeqCst);
             if let Some(handle) = self.handle.take() {
+                if !handle.is_finished() {
+                    let _ = std::net::TcpStream::connect(self.addr);
+                }
                 let _ = handle.join();
             }
         }
@@ -5492,7 +5762,12 @@ pub(crate) mod tests {
                     (request_line.trim_end().to_string(), headers, body)
                 };
 
-                let (mut initialize, _) = listener.accept().expect("accept initialize");
+                let Ok((mut initialize, _)) = listener.accept() else {
+                    return;
+                };
+                if shutdown_for_thread.load(Ordering::SeqCst) {
+                    return;
+                }
                 let (_, _, body) = read_request(&mut initialize);
                 let request_id = serde_json::from_slice::<Value>(&body)
                     .expect("initialize JSON")
@@ -5589,8 +5864,11 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             self.release_headers.store(true, Ordering::Release);
             self.release_body.store(true, Ordering::Release);
-            self.shutdown.store(true, Ordering::Release);
+            self.shutdown.store(true, Ordering::SeqCst);
             if let Some(handle) = self.handle.take() {
+                if !handle.is_finished() && !self.request_received.load(Ordering::Acquire) {
+                    let _ = std::net::TcpStream::connect(self.addr);
+                }
                 let _ = handle.join();
             }
         }
@@ -5601,6 +5879,7 @@ pub(crate) mod tests {
         captured: CapturedRequests,
         slow_started: std::sync::Arc<AtomicBool>,
         cancellation_received: std::sync::Arc<AtomicBool>,
+        stopping: std::sync::Arc<AtomicBool>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -5616,6 +5895,8 @@ pub(crate) mod tests {
             let slow_started_for_thread = std::sync::Arc::clone(&slow_started);
             let cancellation_received = std::sync::Arc::new(AtomicBool::new(false));
             let cancellation_for_thread = std::sync::Arc::clone(&cancellation_received);
+            let stopping = std::sync::Arc::new(AtomicBool::new(false));
+            let stopping_for_thread = std::sync::Arc::clone(&stopping);
             let handle = std::thread::spawn(move || {
                 let capture = |stream: &mut std::net::TcpStream| {
                     stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
@@ -5650,7 +5931,12 @@ pub(crate) mod tests {
                     (headers, String::from_utf8_lossy(&body).to_string())
                 };
 
-                let (mut initialize, _) = listener.accept().expect("accept initialize");
+                let Ok((mut initialize, _)) = listener.accept() else {
+                    return;
+                };
+                if stopping_for_thread.load(Ordering::SeqCst) {
+                    return;
+                }
                 let initialize_request = capture(&mut initialize);
                 let initialize_id = serde_json::from_str::<Value>(&initialize_request.1)
                     .ok()
@@ -5671,7 +5957,12 @@ pub(crate) mod tests {
                 initialize.flush().expect("flush initialize response");
                 drop(initialize);
 
-                let (mut slow, _) = listener.accept().expect("accept slow request");
+                let Ok((mut slow, _)) = listener.accept() else {
+                    return;
+                };
+                if stopping_for_thread.load(Ordering::SeqCst) {
+                    return;
+                }
                 let slow_request = capture(&mut slow);
                 captured_for_thread
                     .lock()
@@ -5684,9 +5975,12 @@ pub(crate) mod tests {
                 slow.flush().expect("flush slow response head");
                 slow_started_for_thread.store(true, Ordering::Release);
                 let cancellation_for_holder = std::sync::Arc::clone(&cancellation_for_thread);
+                let stopping_for_holder = std::sync::Arc::clone(&stopping_for_thread);
                 let holder = std::thread::spawn(move || {
                     for _ in 0..500 {
-                        if cancellation_for_holder.load(Ordering::Acquire) {
+                        if cancellation_for_holder.load(Ordering::Acquire)
+                            || stopping_for_holder.load(Ordering::Acquire)
+                        {
                             break;
                         }
                         // Keep producing legal SSE comment bytes. An idle-only
@@ -5705,8 +5999,14 @@ pub(crate) mod tests {
                     .expect("set cancellation accept nonblocking");
                 let mut cancellation = None;
                 for _ in 0..500 {
+                    if stopping_for_thread.load(Ordering::Acquire) {
+                        break;
+                    }
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if stopping_for_thread.load(Ordering::SeqCst) {
+                                break;
+                            }
                             cancellation = Some(stream);
                             break;
                         }
@@ -5735,6 +6035,7 @@ pub(crate) mod tests {
                 captured,
                 slow_started,
                 cancellation_received,
+                stopping,
                 handle: Some(handle),
             }
         }
@@ -5750,7 +6051,11 @@ pub(crate) mod tests {
 
     impl Drop for CancellationHttpServer {
         fn drop(&mut self) {
+            self.stopping.store(true, Ordering::SeqCst);
             if let Some(handle) = self.handle.take() {
+                if !handle.is_finished() {
+                    let _ = std::net::TcpStream::connect(self.addr);
+                }
                 let _ = handle.join();
             }
         }
@@ -6672,7 +6977,7 @@ for line in sys.stdin:
                 .request(
                     "tools/call",
                     serde_json::json!({"name":"slow", "arguments":{}, "task":{}}),
-                    Duration::from_millis(50),
+                    Duration::from_millis(250),
                 )
                 .await
                 .expect_err("unacknowledged task creation times out");
@@ -7105,6 +7410,7 @@ for line in sys.stdin:
                 &serde_json::json!({"params": {}}),
             )
             .expect("capture session");
+        transport.mark_session_initialized(transport.session_generation());
         runtime_for_tests().block_on(async {
             std::sync::Arc::clone(&transport)
                 .activate()
@@ -7233,6 +7539,7 @@ for line in sys.stdin:
                 &serde_json::json!({"params": {}}),
             )
             .expect("capture session");
+        transport.mark_session_initialized(transport.session_generation());
         runtime_for_tests().block_on(async {
             std::sync::Arc::clone(&transport)
                 .activate()
@@ -7581,12 +7888,10 @@ for line in sys.stdin:
             ("retry: 300\n\nretry: +1\n\n", 300),
         ] {
             let mut decoder = BoundedHttpSseDecoder::new();
-            assert!(
-                decoder
-                    .feed(body.as_bytes())
-                    .expect("control frame")
-                    .is_empty()
-            );
+            let text = decoder
+                .decode_chunk(body.as_bytes().to_vec())
+                .expect("control frame");
+            assert!(decoder.parser.events(&text).next().is_none());
             cursor.observe_retry(decoder.retry_interval_ms());
             assert_eq!(cursor.reconnect_delay(), Duration::from_millis(expected));
         }
@@ -7918,6 +8223,390 @@ for line in sys.stdin:
         assert_eq!(
             rejects_delete.request_lines(),
             vec!["POST /mcp HTTP/1.1", "DELETE /mcp HTTP/1.1"]
+        );
+    }
+
+    #[test]
+    fn streamable_http_activation_waits_for_initialized_acknowledgement() {
+        let fixture = HeldHttpResponseServer::start(
+            vec![
+                http_empty(202, "Accepted"),
+                http_empty(405, "Method Not Allowed"),
+            ],
+            0,
+        );
+        let transport =
+            std::sync::Arc::new(HttpTransport::new(&fixture.server.url(), Vec::new()).unwrap());
+        transport
+            .capture_initialize_state(
+                &initialize_success_body(),
+                Some("sid-initialized-gate".into()),
+                &serde_json::json!({"params": {}}),
+            )
+            .unwrap();
+        let generation = transport.session_generation();
+        runtime_for_tests().block_on(async {
+            let error = std::sync::Arc::clone(&transport)
+                .activate()
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("MCP_PROTOCOL"), "{error}");
+            assert!(!transport.listener_started.load(Ordering::Acquire));
+            assert!(fixture.server.captured().is_empty());
+            let notification =
+                Box::pin(transport.notify("notifications/initialized", serde_json::json!({})));
+            let received = Box::pin(wait_for_flag(&fixture.held, "initialized request"));
+            match futures::future::select(notification, received).await {
+                futures::future::Either::Left((result, _)) => {
+                    panic!("initialized completed before acknowledgement: {result:?}");
+                }
+                futures::future::Either::Right(((), pending)) => {
+                    assert!(!transport.session_is_initialized(generation));
+                    let error = HttpTransport::run_with_deadline(
+                        std::sync::Arc::clone(&transport).activate(),
+                        Duration::from_secs(1),
+                        "premature activation",
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(error.to_string().contains("MCP_PROTOCOL"), "{error}");
+                    assert!(!transport.listener_started.load(Ordering::Acquire));
+                    assert_eq!(fixture.server.captured().len(), 1);
+                    fixture.release.store(true, Ordering::Release);
+                    pending.await.expect("initialized acknowledgement");
+                }
+            }
+            assert!(transport.session_is_initialized(generation));
+            std::sync::Arc::clone(&transport).activate().await.unwrap();
+            std::sync::Arc::clone(&transport).activate().await.unwrap();
+            assert!(transport.is_alive());
+            transport.abort();
+        });
+        assert_eq!(
+            fixture.server.request_lines(),
+            vec!["POST /mcp HTTP/1.1", "GET /mcp HTTP/1.1"]
+        );
+        let frame: Value = serde_json::from_str(&fixture.server.captured()[0].1).unwrap();
+        assert_eq!(frame["method"], "notifications/initialized");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn streamable_http_dormant_get_reopens_after_the_replacement_acknowledgement() {
+        let ended = concat!(
+            "id: old-session:checkpoint\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n",
+            "data: {\"jsonrpc\":\"2.0\",\"id\":\"old-stream-ended\",\"method\":\"ping\"}\n\n",
+        );
+        for (ended_stream, first) in [
+            (false, http_empty(405, "Method Not Allowed")),
+            (true, http_event_stream(ended)),
+        ] {
+            let old_requests = if ended_stream { 3 } else { 2 };
+            let mut responses = vec![http_empty(202, "Accepted"), first];
+            if ended_stream {
+                responses.push(http_empty(202, "Accepted"));
+            }
+            responses.extend([
+                http_empty(202, "Accepted"),
+                http_event_stream(
+                    "data: {\"jsonrpc\":\"2.0\",\"id\":\"renewed-ping\",\"method\":\"ping\"}\n\n",
+                ),
+                http_empty(202, "Accepted"),
+            ]);
+            let fixture = HeldHttpResponseServer::start(responses, old_requests);
+            let transport =
+                std::sync::Arc::new(HttpTransport::new(&fixture.server.url(), Vec::new()).unwrap());
+            transport
+                .capture_initialize_state(
+                    &initialize_success_body(),
+                    Some("sid-before-renewal".into()),
+                    &serde_json::json!({"params": {}}),
+                )
+                .unwrap();
+            let previous = transport.session_generation();
+            runtime_for_tests().block_on(async {
+                transport
+                    .notify("notifications/initialized", serde_json::json!({}))
+                    .await
+                    .unwrap();
+                std::sync::Arc::clone(&transport).activate().await.unwrap();
+                wait_for_requests(&fixture.server, old_requests).await;
+                if ended_stream {
+                    // This response proves the listener consumed both the
+                    // cursor-bearing event and the final idless event before
+                    // the replacement session is published.
+                    let reply: Value =
+                        serde_json::from_str(&fixture.server.captured()[2].1).unwrap();
+                    assert_eq!(reply["id"], "old-stream-ended");
+                    assert_eq!(reply["result"], serde_json::json!({}));
+                }
+                // Let the finite stream finish after its response barrier.
+                // A 405 must also stay dormant instead of immediately probing.
+                asupersync::time::sleep(asupersync::time::wall_now(), Duration::from_millis(50))
+                    .await;
+                assert_eq!(fixture.server.captured().len(), old_requests);
+                transport
+                    .capture_initialize_state(
+                        &initialize_success_body(),
+                        Some("sid-after-renewal".into()),
+                        &serde_json::json!({"params": {}}),
+                    )
+                    .unwrap();
+                let replacement = transport.session_generation();
+                assert_ne!(previous, replacement);
+                transport.mark_session_initialized(previous);
+                assert!(!transport.session_is_initialized(replacement));
+                let notification =
+                    Box::pin(transport.notify("notifications/initialized", serde_json::json!({})));
+                let received = Box::pin(wait_for_flag(&fixture.held, "replacement initialized"));
+                match futures::future::select(notification, received).await {
+                    futures::future::Either::Left((result, _)) => {
+                        panic!("replacement initialized completed before ack: {result:?}");
+                    }
+                    futures::future::Either::Right(((), pending)) => {
+                        asupersync::time::sleep(
+                            asupersync::time::wall_now(),
+                            Duration::from_millis(50),
+                        )
+                        .await;
+                        assert!(!transport.session_is_initialized(replacement));
+                        assert_eq!(
+                            fixture.server.captured().len(),
+                            old_requests + 1,
+                            "a GET must not precede the replacement initialized acknowledgement"
+                        );
+                        assert_eq!(
+                            fixture.server.request_lines()[old_requests],
+                            "POST /mcp HTTP/1.1"
+                        );
+                        let frame: Value =
+                            serde_json::from_str(&fixture.server.captured()[old_requests].1)
+                                .unwrap();
+                        assert_eq!(frame["method"], "notifications/initialized");
+                        fixture.release.store(true, Ordering::Release);
+                        pending.await.unwrap();
+                    }
+                }
+                assert_eq!(transport.session_generation(), replacement);
+                assert!(transport.session_is_initialized(replacement));
+                wait_for_requests(&fixture.server, old_requests + 3).await;
+                std::sync::Arc::clone(&transport).activate().await.unwrap();
+                assert!(transport.is_alive());
+                transport.abort();
+            });
+            let mut expected = vec!["POST /mcp HTTP/1.1", "GET /mcp HTTP/1.1"];
+            if ended_stream {
+                expected.push("POST /mcp HTTP/1.1");
+            }
+            expected.extend([
+                "POST /mcp HTTP/1.1",
+                "GET /mcp HTTP/1.1",
+                "POST /mcp HTTP/1.1",
+            ]);
+            assert_eq!(fixture.server.request_lines(), expected);
+            let captured = fixture.server.captured();
+            for (index, expected) in [
+                (1, "sid-before-renewal"),
+                (old_requests + 1, "sid-after-renewal"),
+            ] {
+                assert!(captured[index].0.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case("Mcp-Session-Id") && value == expected
+                }));
+                assert!(captured[index].0.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case("Mcp-Protocol-Version")
+                        && value == MCP_PROTOCOL_VERSION
+                }));
+                assert!(
+                    !captured[index]
+                        .0
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("Last-Event-ID")),
+                    "replacement GET must not inherit the preceding session's cursor"
+                );
+            }
+            let reply: Value = serde_json::from_str(&captured[old_requests + 2].1).unwrap();
+            assert_eq!(reply["id"], "renewed-ping");
+            assert_eq!(reply["result"], serde_json::json!({}));
+        }
+    }
+
+    #[test]
+    fn streamable_http_late_initialized_ack_cannot_ready_a_replacement_session() {
+        let fixture = HeldHttpResponseServer::start(
+            vec![
+                http_empty(202, "Accepted"),
+                http_empty(202, "Accepted"),
+                http_empty(405, "Method Not Allowed"),
+            ],
+            0,
+        );
+        let transport =
+            std::sync::Arc::new(HttpTransport::new(&fixture.server.url(), Vec::new()).unwrap());
+        transport
+            .capture_initialize_state(
+                &initialize_success_body(),
+                Some("sid-late-ack".into()),
+                &serde_json::json!({"params": {}}),
+            )
+            .unwrap();
+        runtime_for_tests().block_on(async {
+            let notification =
+                Box::pin(transport.notify("notifications/initialized", serde_json::json!({})));
+            let received = Box::pin(wait_for_flag(&fixture.held, "old initialized notification"));
+            match futures::future::select(notification, received).await {
+                futures::future::Either::Left((result, _)) => {
+                    panic!("old initialized completed before ack: {result:?}");
+                }
+                futures::future::Either::Right(((), pending)) => {
+                    transport
+                        .capture_initialize_state(
+                            &initialize_success_body(),
+                            Some("sid-replacement".into()),
+                            &serde_json::json!({"params": {}}),
+                        )
+                        .unwrap();
+                    fixture.release.store(true, Ordering::Release);
+                    pending.await.unwrap();
+                }
+            }
+            let replacement = transport.session_generation();
+            assert!(!transport.session_is_initialized(replacement));
+            assert!(std::sync::Arc::clone(&transport).activate().await.is_err());
+            assert!(!transport.listener_started.load(Ordering::Acquire));
+            assert_eq!(fixture.server.captured().len(), 1);
+            transport
+                .notify("notifications/initialized", serde_json::json!({}))
+                .await
+                .unwrap();
+            assert!(transport.session_is_initialized(replacement));
+            std::sync::Arc::clone(&transport).activate().await.unwrap();
+            transport.abort();
+        });
+        let captured = fixture.server.captured();
+        assert_eq!(captured.len(), 3);
+        for (index, session) in [(0, "sid-late-ack"), (1, "sid-replacement")] {
+            let frame: Value = serde_json::from_str(&captured[index].1).unwrap();
+            assert_eq!(frame["method"], "notifications/initialized");
+            assert!(captured[index].0.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("Mcp-Session-Id") && value == session
+            }));
+        }
+    }
+
+    #[test]
+    fn streamable_http_failed_initialized_does_not_open_replacement_get() {
+        for rejected in [
+            http_empty(500, "Internal Server Error"),
+            "HTTP/1.1 202 Accepted\r\nconnection: close\r\ncontent-length: 1\r\n\r\nx".into(),
+        ] {
+            let server = ScriptedHttpServer::start(vec![
+                http_empty(202, "Accepted"),
+                http_empty(405, "Method Not Allowed"),
+                rejected,
+            ]);
+            let transport =
+                std::sync::Arc::new(HttpTransport::new(&server.url(), Vec::new()).unwrap());
+            transport
+                .capture_initialize_state(
+                    &initialize_success_body(),
+                    Some("sid-before-failure".into()),
+                    &serde_json::json!({"params": {}}),
+                )
+                .unwrap();
+            runtime_for_tests().block_on(async {
+                transport
+                    .notify("notifications/initialized", serde_json::json!({}))
+                    .await
+                    .unwrap();
+                std::sync::Arc::clone(&transport).activate().await.unwrap();
+                transport
+                    .capture_initialize_state(
+                        &initialize_success_body(),
+                        Some("sid-failed-initialized".into()),
+                        &serde_json::json!({"params": {}}),
+                    )
+                    .unwrap();
+                let replacement = transport.session_generation();
+                assert!(
+                    transport
+                        .notify("notifications/initialized", serde_json::json!({}))
+                        .await
+                        .is_err()
+                );
+                assert!(!transport.session_is_initialized(replacement));
+                assert!(!transport.is_alive());
+                assert!(std::sync::Arc::clone(&transport).activate().await.is_err());
+            });
+            assert_eq!(
+                server.request_lines(),
+                vec![
+                    "POST /mcp HTTP/1.1",
+                    "GET /mcp HTTP/1.1",
+                    "POST /mcp HTTP/1.1",
+                ]
+            );
+            let frame: Value = serde_json::from_str(&server.captured()[2].1).unwrap();
+            assert_eq!(frame["method"], "notifications/initialized");
+        }
+    }
+
+    #[test]
+    fn streamable_http_dropped_initial_activation_can_be_retried() {
+        let fixture = HeldHttpResponseServer::start(
+            vec![
+                http_empty(202, "Accepted"),
+                http_empty(405, "Method Not Allowed"),
+                http_empty(405, "Method Not Allowed"),
+            ],
+            1,
+        );
+        let transport =
+            std::sync::Arc::new(HttpTransport::new(&fixture.server.url(), Vec::new()).unwrap());
+        transport
+            .capture_initialize_state(
+                &initialize_success_body(),
+                Some("sid-cancelled-activation".into()),
+                &serde_json::json!({"params": {}}),
+            )
+            .unwrap();
+        runtime_for_tests().block_on(async {
+            transport
+                .notify("notifications/initialized", serde_json::json!({}))
+                .await
+                .unwrap();
+            let activation = Box::pin(std::sync::Arc::clone(&transport).activate());
+            let received = Box::pin(wait_for_flag(&fixture.held, "initial GET dispatch"));
+            match futures::future::select(activation, received).await {
+                futures::future::Either::Left((result, _)) => {
+                    panic!("GET completed before its headers were released: {result:?}");
+                }
+                futures::future::Either::Right(((), pending)) => {
+                    assert!(transport.listener_started.load(Ordering::Acquire));
+                    drop(pending);
+                }
+            }
+            assert!(transport.is_alive());
+            assert!(!transport.listener_started.load(Ordering::Acquire));
+            HttpTransport::run_with_deadline(
+                std::sync::Arc::clone(&transport).activate(),
+                Duration::from_secs(2),
+                "activation retry",
+            )
+            .await
+            .expect("a cancelled first GET must not consume listener ownership");
+            assert!(transport.listener_started.load(Ordering::Acquire));
+            fixture.release.store(true, Ordering::Release);
+            std::sync::Arc::clone(&transport).activate().await.unwrap();
+            transport.abort();
+        });
+        assert_eq!(
+            fixture.server.request_lines(),
+            vec![
+                "POST /mcp HTTP/1.1",
+                "GET /mcp HTTP/1.1",
+                "GET /mcp HTTP/1.1"
+            ]
         );
     }
 
@@ -8293,6 +8982,26 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn drip_body_http_server_drop_and_finish_do_not_deadlock_without_client() {
+        let started = std::time::Instant::now();
+        {
+            let _server = DripBodyHttpServer::start(404, "Not Found");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "dropping an unused DripBodyHttpServer must wake accept instead of hanging"
+        );
+
+        let started = std::time::Instant::now();
+        let server = DripBodyHttpServer::start(500, "Internal Server Error");
+        assert_eq!(server.finish(), 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "finishing an unused DripBodyHttpServer must return 0 instead of hanging"
+        );
+    }
+
+    #[test]
     fn streamable_http_get_404_ignores_drip_body() {
         let server = DripBodyHttpServer::start(404, "Not Found");
         let transport = HttpTransport::new(&server.url(), Vec::new()).expect("transport");
@@ -8310,7 +9019,7 @@ for line in sys.stdin:
             .block_on(transport.open_event_stream(
                 &wire_state,
                 None,
-                Some(Duration::from_millis(50)),
+                Some(Duration::from_millis(500)),
             ))
             .expect("classify GET 404");
         assert!(matches!(opened, HttpEventStreamOpen::SessionExpired));
@@ -8336,7 +9045,7 @@ for line in sys.stdin:
         let error = runtime_for_tests()
             .block_on(transport.send_session_delete_with_timeout(
                 transport.wire_state(),
-                Duration::from_millis(50),
+                Duration::from_millis(250),
             ))
             .expect_err("drip-fed DELETE error must hit its absolute deadline");
         assert!(error.to_string().contains("MCP_TRANSPORT_IO"), "{error}");

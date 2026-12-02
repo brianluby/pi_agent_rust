@@ -2095,7 +2095,7 @@ fn write_jsonl_append_bytes(file: &mut std::fs::File, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
-fn session_persistence_lock_path(path: &Path) -> PathBuf {
+pub(crate) fn session_persistence_lock_path(path: &Path) -> PathBuf {
     let mut lock_path = path.as_os_str().to_os_string();
     lock_path.push(".lock");
     PathBuf::from(lock_path)
@@ -4089,11 +4089,7 @@ impl<'a> StreamReminderProjection<'a> {
     fn append(&mut self, index: usize, entry: &'a SessionEntry) {
         match entry {
             SessionEntry::Message(message) => {
-                if matches!(
-                    &message.message,
-                    SessionMessage::BashExecution { extra, .. }
-                        if extra.get("excludeFromContext").and_then(Value::as_bool) == Some(true)
-                ) {
+                if message.message.excluded_from_context() {
                     return;
                 }
                 if stream_reminder_rule_id(entry).is_some() {
@@ -4348,6 +4344,7 @@ impl Session {
         config: &Config,
         picker_input_override: Option<String>,
     ) -> Result<Self> {
+        const PAGE_SIZE: usize = 20;
         let is_interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         let mut picker_input_override = picker_input_override;
         // The interactive session picker is part of the TUI front-end. Without
@@ -4413,39 +4410,45 @@ impl Session {
             "Failed to refresh session metadata in index during picker refresh",
         );
         merge_scanned_session_entries(&mut by_path, scanned.entries);
-        let mut entries = by_path
-            .into_values()
-            .filter(|entry| workspace.matches(&entry.cwd))
-            .collect::<Vec<_>>();
+        let (mut entries, alternates) = crate::session_index::picker_rows(
+            by_path
+                .into_values()
+                .filter(|entry| workspace.matches(&entry.cwd))
+                .map(SessionPickEntry::into_meta),
+        );
 
         if entries.is_empty() {
             return Ok(Self::create_with_dir_and_store(Some(base_dir), store_kind));
         }
-
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.last_modified_ms));
-        let max_entries = 20usize.min(entries.len());
-        let mut entries = entries.into_iter().take(max_entries).collect::<Vec<_>>();
 
         let console = PiConsole::new();
         console.render_info("Select a session to resume:");
 
         let headers = ["#", "Timestamp", "Messages", "Name", "Path"];
 
-        let mut attempts = 0;
+        let mut page = 0usize;
+        let mut invalid_selections = 0;
         loop {
             if entries.is_empty() {
                 console.render_warning("No resumable sessions available. Starting a new session.");
                 return Ok(Self::create_with_dir_and_store(Some(base_dir), store_kind));
             }
 
+            let last_page = (entries.len() - 1) / PAGE_SIZE;
+            page = page.min(last_page);
             let mut rows: Vec<Vec<String>> = Vec::new();
-            for (idx, entry) in entries.iter().enumerate() {
+            for (idx, entry) in entries
+                .iter()
+                .enumerate()
+                .skip(page * PAGE_SIZE)
+                .take(PAGE_SIZE)
+            {
                 rows.push(vec![
                     format!("{}", idx + 1),
                     entry.timestamp.clone(),
                     entry.message_count.to_string(),
                     entry.name.clone().unwrap_or_else(|| entry.id.clone()),
-                    entry.path.display().to_string(),
+                    entry.path.clone(),
                 ]);
             }
             let row_refs: Vec<Vec<&str>> = rows
@@ -4454,14 +4457,18 @@ impl Session {
                 .collect();
             console.render_table(&headers, &row_refs);
 
-            attempts += 1;
-            if attempts > 3 {
+            if invalid_selections >= 3 {
                 console.render_warning("No selection made. Starting a new session.");
                 return Ok(Self::create_with_dir_and_store(Some(base_dir), store_kind));
             }
 
+            let navigation = if last_page > 0 {
+                ", n/p to change page"
+            } else {
+                ""
+            };
             print!(
-                "Enter selection (1-{}, blank to start new): ",
+                "Enter selection (1-{}{navigation}, blank to start new): ",
                 entries.len()
             );
             let _ = std::io::stdout().flush();
@@ -4479,49 +4486,120 @@ impl Session {
                 return Ok(Self::create_with_dir_and_store(Some(base_dir), store_kind));
             }
 
+            if input.eq_ignore_ascii_case("n") || input.eq_ignore_ascii_case("p") {
+                page = if input.eq_ignore_ascii_case("n") {
+                    (page + 1).min(last_page)
+                } else {
+                    page.saturating_sub(1)
+                };
+                continue;
+            }
             match input.parse::<usize>() {
                 Ok(selection) if selection > 0 && selection <= entries.len() => {
                     let selected = &entries[selection - 1];
-                    match Self::open(selected.path.to_string_lossy().as_ref()).await {
-                        Ok(mut session) => {
-                            session.session_dir = Some(base_dir.clone());
-                            return Ok(session);
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                path = %selected.path.display(),
-                                error = %err,
-                                "Failed to open selected session while resuming"
-                            );
-                            prune_session_index_path(
-                                &session_index,
-                                &selected.path,
-                                "Failed to prune unreadable selected session after picker open failure",
-                            );
-                            entries.remove(selection - 1);
-
-                            if is_interactive {
-                                console.render_warning(
-                                    "Selected session could not be opened. Pick another session.",
-                                );
-                                continue;
-                            }
-
-                            console.render_warning(
-                                "Selected session could not be opened. Starting a new session.",
-                            );
-                            return Ok(Self::create_with_dir_and_store(
-                                Some(base_dir.clone()),
-                                store_kind,
-                            ));
-                        }
+                    if let Some(session) =
+                        Self::open_picker_choice(selected, &alternates, &base_dir, &workspace).await
+                    {
+                        return Ok(session);
                     }
+                    entries.remove(selection - 1);
+                    if is_interactive {
+                        console.render_warning(
+                            "Selected session could not be opened. Pick another session.",
+                        );
+                        continue;
+                    }
+                    console.render_warning(
+                        "Selected session could not be opened. Starting a new session.",
+                    );
+                    return Ok(Self::create_with_dir_and_store(Some(base_dir), store_kind));
                 }
                 _ => {
+                    invalid_selections += 1;
                     console.render_warning("Invalid selection. Try again.");
                 }
             }
         }
+    }
+
+    /// Reopen the selected logical session even if a physical copy has
+    /// disappeared since discovery. A replacement file belongs to its new ID.
+    pub(crate) async fn open_picker_choice(
+        selected: &crate::session_index::SessionMeta,
+        alternates: &HashMap<String, Vec<String>>,
+        base_dir: &Path,
+        workspace: &DiscoveryWorkspace,
+    ) -> Option<Self> {
+        let index = SessionIndex::for_sessions_root(base_dir);
+        let mut recovered = None;
+        let paths = std::iter::once(&selected.path)
+            .chain(alternates.get(&selected.id).into_iter().flatten());
+        for path in paths {
+            match Self::open_discovered_session(path, &selected.id, workspace, &index).await {
+                Ok(Some(mut session)) => {
+                    session.session_dir = Some(base_dir.to_path_buf());
+                    if !session.source_integrity_failed {
+                        return Some(session);
+                    }
+                    // Preserve access to the recovery view if no intact copy exists.
+                    if recovered.is_none() {
+                        recovered = Some(session);
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%path, %error, "Failed to open selected session while resuming");
+                    prune_session_index_path(
+                        &index,
+                        Path::new(path),
+                        "Failed to prune unreadable selected session after picker open failure",
+                    );
+                }
+            }
+        }
+        recovered
+    }
+
+    /// A restored backup may preserve both fields of the discovery cache key
+    /// (size and mtime) while replacing the session or its workspace binding.
+    async fn open_discovered_session(
+        path: &str,
+        expected_id: &str,
+        workspace: &DiscoveryWorkspace,
+        index: &SessionIndex,
+    ) -> Result<Option<Self>> {
+        let session = Self::open(path).await?;
+        let matches = if !expected_id.is_empty() && session.header.id != expected_id {
+            false
+        } else if session.v2_partial_hydration {
+            // A binding anywhere in the history applies, including off-branch
+            // rows omitted from the loaded V2 tail. Skip media hydration.
+            let saved =
+                crate::session_workdir::inspect_saved_session_workdir(Path::new(path)).await?;
+            saved.session_id == session.header.id
+                && saved.workdir.original_cwd == Path::new(&session.header.cwd)
+                && saved
+                    .workdir
+                    .bound_cwd
+                    .to_str()
+                    .is_some_and(|cwd| workspace.matches(cwd))
+        } else {
+            let bound = crate::session_workdir::binding_path_from_entries(
+                &session.header,
+                &session.entries,
+            )?;
+            bound.to_str().is_some_and(|cwd| workspace.matches(cwd))
+        };
+        if matches {
+            return Ok(Some(session));
+        }
+
+        tracing::warn!(%path, "Session identity or workspace changed after discovery");
+        // Refresh the discovered path (which can be a symlink), so the new
+        // occupant is discoverable under its own ID and workspace.
+        let updated = load_session_meta(Path::new(path))?;
+        refresh_session_index_entries(index, &[updated], "Refreshing replaced session row");
+        Ok(None)
     }
 
     /// Create an in-memory (ephemeral) session.
@@ -5455,32 +5533,36 @@ impl Session {
         let mut candidates = by_path
             .into_values()
             .filter(|entry| workspace.matches(&entry.cwd))
+            .map(SessionPickEntry::into_meta)
             .collect::<Vec<_>>();
-        candidates.sort_by_key(|entry| std::cmp::Reverse(entry.last_modified_ms));
+        // Keep every physical copy here: a read-only recovered copy must
+        // not hide another writable copy during automatic continuation.
+        candidates.sort_unstable_by(crate::session_index::SessionMeta::resume_order);
 
-        for entry in &candidates {
-            match Self::open(entry.path.to_string_lossy().as_ref()).await {
-                Ok(session) if session.source_integrity_failed => {
+        for entry in candidates {
+            match Self::open_discovered_session(&entry.path, &entry.id, &workspace, &index).await {
+                Ok(Some(session)) if session.source_integrity_failed => {
                     // Explicit open still permits inspection of recovered rows. Automatic
                     // continuation must choose a session whose next turn can be persisted.
                     tracing::warn!(
-                        path = %entry.path.display(),
+                        path = %entry.path,
                         "Skipping recovered read-only session while continuing"
                     );
                 }
-                Ok(mut session) => {
+                Ok(Some(mut session)) => {
                     session.session_dir = Some(base_dir.clone());
-                    return Ok(Some((session, entry.path.clone())));
+                    return Ok(Some((session, PathBuf::from(entry.path))));
                 }
+                Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(
-                        path = %entry.path.display(),
+                        path = %entry.path,
                         error = %err,
                         "Skipping unreadable session candidate while continuing"
                     );
                     prune_session_index_path(
                         &index,
-                        &entry.path,
+                        Path::new(&entry.path),
                         "Failed to prune unreadable session after resume candidate open failure",
                     );
                 }
@@ -7758,6 +7840,19 @@ struct SessionPickEntry {
 }
 
 impl SessionPickEntry {
+    fn into_meta(self) -> crate::session_index::SessionMeta {
+        crate::session_index::SessionMeta {
+            path: self.path.display().to_string(),
+            id: self.id,
+            cwd: self.cwd,
+            timestamp: self.timestamp,
+            message_count: self.message_count,
+            last_modified_ms: self.last_modified_ms,
+            size_bytes: self.size_bytes,
+            name: self.name,
+        }
+    }
+
     fn from_meta(meta: crate::session_index::SessionMeta) -> Self {
         Self {
             path: PathBuf::from(meta.path),
@@ -8448,7 +8543,18 @@ fn infer_session_root_from_path(path: &Path) -> Option<PathBuf> {
     Some(parent)
 }
 
+impl SessionMessage {
+    /// Excluded shell commands stay in the session transcript only.
+    pub(crate) fn excluded_from_context(&self) -> bool {
+        matches!(self, Self::BashExecution { extra, .. }
+            if extra.get("excludeFromContext").and_then(Value::as_bool) == Some(true))
+    }
+}
+
 pub(crate) fn session_message_to_model(message: &SessionMessage) -> Option<Message> {
+    if message.excluded_from_context() {
+        return None;
+    }
     match message {
         SessionMessage::User { content, timestamp } => Some(Message::User(UserMessage {
             content: content.clone(),
@@ -8491,15 +8597,8 @@ pub(crate) fn session_message_to_model(message: &SessionMessage) -> Option<Messa
             truncated,
             full_output_path,
             timestamp,
-            extra,
+            ..
         } => {
-            if extra
-                .get("excludeFromContext")
-                .and_then(Value::as_bool)
-                .is_some_and(|v| v)
-            {
-                return None;
-            }
             let text = bash_execution_to_text(
                 command,
                 output,
@@ -16384,6 +16483,126 @@ mod tests {
         assert!(scanned.entries.is_empty());
         assert!(scanned.refreshed_entries.is_empty());
         assert_eq!(scanned.failed_paths, vec![path]);
+    }
+
+    #[test]
+    fn picker_opens_another_copy_when_preferred_paths_disappear_or_change_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let remaining = root.path().join("remaining.jsonl");
+        let replaced = root.path().join("replaced.jsonl");
+        let missing = root.path().join("missing.jsonl");
+        for path in [&remaining, &replaced] {
+            let header = SessionHeader::new();
+            std::fs::write(
+                path,
+                format!("{}\n", serde_json::to_string(&header).unwrap()),
+            )
+            .unwrap();
+        }
+        let mut selected = crate::session_index::build_meta_from_file(&remaining).unwrap();
+        selected.path = missing.display().to_string();
+        let alternates = HashMap::from([(
+            selected.id.clone(),
+            vec![
+                replaced.display().to_string(),
+                remaining.display().to_string(),
+            ],
+        )]);
+        let opened = run_async(Session::open_picker_choice(
+            &selected,
+            &alternates,
+            root.path(),
+            &DiscoveryWorkspace::new(Path::new(&selected.cwd)),
+        ))
+        .expect("open the surviving copy with the selected ID");
+        assert_eq!(opened.header.id, selected.id);
+        assert_eq!(opened.path.as_deref(), Some(remaining.as_path()));
+        assert_eq!(opened.session_dir.as_deref(), Some(root.path()));
+    }
+
+    #[test]
+    fn picker_prefers_an_intact_copy_but_preserves_the_only_recovery_view() {
+        let root = tempfile::tempdir().unwrap();
+        let damaged = root.path().join("damaged.jsonl");
+        let intact = root.path().join("intact.jsonl");
+        let mut session = Session::create_with_dir(Some(root.path().to_path_buf()));
+        session.path = Some(damaged.clone());
+        session.append_message(make_test_message("surviving user turn"));
+        run_async(session.save()).unwrap();
+        std::fs::copy(&damaged, &intact).unwrap();
+
+        let selected = crate::session_index::build_meta_from_file(&damaged).unwrap();
+        let workspace = DiscoveryWorkspace::new(Path::new(&selected.cwd));
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&damaged)
+            .unwrap();
+        writeln!(file, "{{invalid row").unwrap();
+        drop(file);
+        let original = std::fs::read(&damaged).unwrap();
+        let alternates = HashMap::from([(selected.id.clone(), vec![intact.display().to_string()])]);
+        let mut usable = run_async(Session::open_picker_choice(
+            &selected,
+            &alternates,
+            root.path(),
+            &workspace,
+        ))
+        .expect("open the intact duplicate");
+        assert_eq!(usable.path.as_deref(), Some(intact.as_path()));
+        usable.append_message(make_test_message("continue the selected session"));
+        run_async(usable.save()).expect("the chosen copy can persist another turn");
+        let recovered = run_async(Session::open_picker_choice(
+            &selected,
+            &HashMap::new(),
+            root.path(),
+            &workspace,
+        ))
+        .expect("the only recovery view remains inspectable");
+        assert!(recovered.source_integrity_failed);
+        assert_eq!(std::fs::read(&damaged).unwrap(), original);
+    }
+
+    #[test]
+    fn continue_skips_a_replaced_workspace_even_when_the_cached_file_stamp_matches() {
+        let _lock = current_dir_lock();
+        let root = tempfile::tempdir().unwrap();
+        let local = root.path().join("work-a");
+        let foreign = root.path().join("work-b");
+        std::fs::create_dir(&local).unwrap();
+        std::fs::create_dir(&foreign).unwrap();
+        let _guard = CurrentDirGuard::new(&local);
+        let cwd = std::env::current_dir().unwrap();
+        let sessions = root.path().join("sessions");
+        let folder = sessions.join(encode_cwd(&cwd));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("restored.jsonl");
+        let mut header = SessionHeader::new();
+        header.cwd = cwd.display().to_string();
+        let write_header = |header: &SessionHeader| {
+            let mut file = std::fs::File::create(&path).unwrap();
+            writeln!(file, "{}", serde_json::to_string(header).unwrap()).unwrap();
+        };
+        write_header(&header);
+        let index = SessionIndex::for_sessions_root(&sessions);
+        index.reindex_all().unwrap();
+        let before = session_file_stats(&path).unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        // This backup has the same logical ID, length and modification time.
+        // Its reopened workspace is the only distinction from the cached row.
+        header.cwd = cwd.with_file_name("work-b").display().to_string();
+        write_header(&header);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(session_file_stats(&path).unwrap(), before);
+        let recent = run_async(Session::recent_session_path_in_dir(Some(&sessions))).unwrap();
+        assert!(recent.is_none());
+        let repaired = index.list_sessions_for_workspace(&foreign).unwrap();
+        assert!(repaired.iter().any(|entry| entry.id == header.id));
     }
 
     /// `--continue` on a surface that builds from a PATH must land on exactly

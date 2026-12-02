@@ -76,16 +76,22 @@ impl Default for SseEvent {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ChunkPrefix {
+    /// The first nonempty input may begin with a UTF-8 BOM.
+    StreamStart,
+    /// CR ended the last line. A leading LF belongs to that terminator.
+    AfterCr,
+    Ordinary,
+}
+
 /// Parser state for SSE stream.
 #[derive(Debug)]
 pub struct SseParser {
     buffer: String,
     current: SseEvent,
     has_data: bool,
-    /// Whether we've already stripped the BOM from the first feed.
-    bom_checked: bool,
-    /// Number of bytes in `buffer` that have already been scanned for newlines.
-    scanned_len: usize,
+    prefix: ChunkPrefix,
     /// Per-event data accumulation cap in bytes.
     max_event_data_bytes: usize,
     /// A local limit failure poisons the parser until a new one is created.
@@ -98,8 +104,7 @@ impl Default for SseParser {
             buffer: String::new(),
             current: SseEvent::default(),
             has_data: false,
-            bom_checked: false,
-            scanned_len: 0,
+            prefix: ChunkPrefix::StreamStart,
             max_event_data_bytes: MAX_EVENT_DATA_BYTES,
             failed: false,
         }
@@ -278,7 +283,6 @@ impl SseParser {
         self.buffer = String::new();
         self.current = SseEvent::default();
         self.has_data = false;
-        self.scanned_len = 0;
         self.failed = true;
     }
 
@@ -288,7 +292,6 @@ impl SseParser {
     fn process_source<F>(
         source: &str,
         scan_start: usize,
-        bom_checked: &mut bool,
         current: &mut SseEvent,
         has_data: &mut bool,
         max_event_data_bytes: usize,
@@ -301,49 +304,13 @@ impl SseParser {
         let mut start = 0usize;
         let mut search_pos = scan_start;
 
-        // Strip UTF-8 BOM from the beginning of the stream (SSE spec compliance).
-        if !*bom_checked && !source.is_empty() {
-            *bom_checked = true;
-            if source.starts_with('\u{FEFF}') {
-                start = 3;
-                if search_pos < 3 {
-                    search_pos = 3;
-                }
-            }
-        }
-
         // Use memchr2 to find either \r or \n
         while let Some(rel_pos) = memchr::memchr2(b'\r', b'\n', &bytes[search_pos..]) {
             let pos = search_pos + rel_pos;
-            let b = bytes[pos];
-
-            let line_end;
-            let next_start;
-
-            if b == b'\n' {
-                // Bare LF
-                line_end = pos;
-                next_start = pos + 1;
-            } else {
-                // Found \r
-                if pos + 1 < source.len() {
-                    line_end = pos;
-                    next_start = if bytes[pos + 1] == b'\n' {
-                        // CRLF
-                        pos + 2
-                    } else {
-                        // Bare CR
-                        pos + 1
-                    };
-                } else {
-                    // CR at end of buffer - wait for more data to check for \n
-                    break;
-                }
-            }
-
-            let line = &source[start..line_end];
-            start = next_start;
-            search_pos = next_start;
+            let line = &source[start..pos];
+            let crlf = bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n');
+            start = pos + 1 + usize::from(crlf);
+            search_pos = start;
 
             if line.is_empty() {
                 // Blank line = event boundary
@@ -390,12 +357,24 @@ impl SseParser {
     where
         F: FnMut(SseEvent),
     {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let data = match self.prefix {
+            ChunkPrefix::StreamStart => data.strip_prefix('\u{feff}').unwrap_or(data),
+            ChunkPrefix::AfterCr => data.strip_prefix('\n').unwrap_or(data),
+            ChunkPrefix::Ordinary => data,
+        };
+        self.prefix = if data.ends_with('\r') {
+            ChunkPrefix::AfterCr
+        } else {
+            ChunkPrefix::Ordinary
+        };
         if self.buffer.is_empty() {
             // Fast path: process data directly without copying to buffer.
             let consumed = Self::process_source(
                 data,
                 0,
-                &mut self.bom_checked,
                 &mut self.current,
                 &mut self.has_data,
                 self.max_event_data_bytes,
@@ -412,13 +391,11 @@ impl SseParser {
             // only after consuming a prefix, so a large completed frame does
             // not leave its allocation attached to a small unfinished tail.
             let mut combined = std::mem::take(&mut self.buffer);
+            let scan_start = combined.len();
             combined.push_str(data);
-            // Re-scan from the last safe point (minus 1 to handle split CRLF).
-            let scan_start = self.scanned_len.saturating_sub(1);
             let consumed = Self::process_source(
                 &combined,
                 scan_start,
-                &mut self.bom_checked,
                 &mut self.current,
                 &mut self.has_data,
                 self.max_event_data_bytes,
@@ -437,8 +414,6 @@ impl SseParser {
                 };
             }
         }
-        // Whether we drained or not, the entire remaining buffer has been scanned.
-        self.scanned_len = self.buffer.len();
         Ok(())
     }
 
@@ -454,6 +429,21 @@ impl SseParser {
             events.push(error.into_event());
         }
         events
+    }
+
+    /// Dispatch one event at a time from validated text. A borrowed chunk
+    /// may contain many events carrying the same large replay ID. Consumers
+    /// that stop at a matching response need never expand its suffix.
+    pub(crate) fn events<'a>(&'a mut self, text: &'a str) -> impl Iterator<Item = SseEvent> + 'a {
+        text.split_inclusive(['\r', '\n']).filter_map(|line| {
+            // One terminator can complete at most one event. The parser
+            // also recognizes a CRLF split between these slices.
+            let mut event = None;
+            match self.feed_into(line, |parsed| event = Some(parsed)) {
+                Ok(()) => event,
+                Err(error) => Some(error.into_event()),
+            }
+        })
     }
 
     /// Check if the parser has any pending data.
@@ -475,10 +465,8 @@ impl SseParser {
         // First, process any remaining buffer content that doesn't end with newline
         if !self.buffer.is_empty() {
             let line = std::mem::take(&mut self.buffer);
-            self.scanned_len = 0;
-            let line = line.trim_end_matches('\r');
             if let Err(error) = Self::process_line(
-                line,
+                &line,
                 &mut self.current,
                 &mut self.has_data,
                 self.max_event_data_bytes,
@@ -633,17 +621,10 @@ where
         let start = self.buffered_input_offset;
         let mut end = memchr::memchr2(b'\r', b'\n', &bytes[start..])
             .map_or(bytes.len(), |offset| start + offset + 1);
-        // A trailing CR is deliberately deferred by SseParser. Preserve its
-        // lookahead when available, including CRLF or one following UTF-8
-        // code point, rather than making a complete large line look partial.
-        if end > start && bytes[end - 1] == b'\r' && end < bytes.len() {
+        // Consume a contiguous CRLF in one step. With split CRLF the parser
+        // consumes the LF on the next feed, without delaying dispatch.
+        if bytes[end - 1] == b'\r' && bytes.get(end) == Some(&b'\n') {
             end += 1;
-            for _ in 0..3 {
-                if end == bytes.len() || bytes[end] & 0xc0 != 0x80 {
-                    break;
-                }
-                end += 1;
-            }
         }
         let result = self.process_chunk(&bytes[start..end]);
         if end < bytes.len() {
@@ -1206,9 +1187,9 @@ mod tests {
         }
         assert!(parser.feed("").is_empty());
         assert_eq!(parser.buffer.as_ptr(), allocation);
-        // A CR at the end of a chunk remains deferred for CRLF lookahead.
+        // CR completes the line immediately and releases the consumed prefix.
         assert!(parser.feed("\r").is_empty());
-        assert_eq!(parser.buffer.as_ptr(), allocation);
+        assert_eq!(parser.buffer.capacity(), 0);
         let events = parser.feed("\n\n");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, fragment.repeat(fragments));
@@ -1429,6 +1410,42 @@ mod tests {
         let events = parser.feed("data: hello\r\n\r\n");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, "hello");
+    }
+
+    #[test]
+    fn split_crlf_ends_each_line_once_even_across_empty_feeds() {
+        let mut parser = SseParser::new();
+        assert!(parser.feed("id: checkpoint\rdata: first\r").is_empty());
+        assert!(parser.feed("").is_empty());
+        assert!(parser.feed("\ndata: second\r").is_empty());
+        let events = parser.feed("\r");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "first\nsecond");
+        assert_eq!(events[0].id.as_deref(), Some("checkpoint"));
+        assert!(events[0].id_was_explicit);
+        assert!(!parser.has_pending());
+        assert!(parser.feed("\n").is_empty());
+        assert!(parser.flush().is_none());
+    }
+
+    #[test]
+    fn cr_delimited_event_is_ready_while_transport_stays_open() {
+        let source = stream::iter([Ok(b"data: [DONE]\r\r".to_vec())]).chain(stream::pending());
+        let mut stream = SseStream::new(source);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let Poll::Ready(Some(Ok(event))) = Pin::new(&mut stream).poll_next_event(&mut cx) else {
+            panic!("a completed terminal frame must not wait for transport EOF or another byte");
+        };
+        assert_eq!(event.data, "[DONE]");
+        assert!(Pin::new(&mut stream).poll_next_event(&mut cx).is_pending());
+    }
+
+    #[test]
+    fn cr_delimited_prefix_precedes_bad_utf8() {
+        let (events, errors) = parse_stream_chunks(vec![b"data: complete\r\r\xff".to_vec()]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "complete");
+        assert_eq!(errors, [ErrorKind::InvalidData]);
     }
 
     #[test]
@@ -2609,9 +2626,8 @@ data: {"type":"message_stop"}
     fn demand_driven_decoding_keeps_complete_large_lines_complete() {
         let payload = "x".repeat(MAX_BUFFER_SIZE + 1);
         for ending in ["\n", "\r", "\r\n"] {
-            // A complete CR line needs lookahead, including a non-ASCII
-            // unknown field. Internal scheduling must not turn it into an
-            // oversized incomplete line or split that lookahead code point.
+            // Internal scheduling must not turn a complete large line into
+            // an oversized partial line or lose the non-ASCII field after it.
             let input = format!(
                 "data: {payload}{ending}😀: ignored{ending}{ending}data: last{ending}{ending}"
             );

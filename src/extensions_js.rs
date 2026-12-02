@@ -61,6 +61,7 @@ use swc_ecma_parser::{Parser as SwcParser, StringInput, Syntax, TsSyntax};
 use swc_ecma_transforms_base::resolver;
 use swc_ecma_transforms_typescript::strip;
 
+mod compression;
 mod executable;
 mod intl;
 pub(crate) mod process_session;
@@ -11949,7 +11950,7 @@ export default nativePath;
     modules.insert(
         "node:child_process".to_string(),
         compressed_js_literal!(r#"
-import { StringDecoder } from "node:string_decoder";
+import { Readable } from "node:stream";
 
 const __pi_child_process_state = {
   // Native process IDs are u32. Provisional handles must never collide with
@@ -12000,77 +12001,119 @@ function __makeEmitter() {
   return emitter;
 }
 
+function __emitExitOnce(child, code, signal = null) {
+  if (child.__pi_exited) return;
+  child.__pi_exited = true;
+  child.exitCode = code;
+  child.signalCode = signal;
+  child.emit("exit", code, signal);
+}
+
 function __emitCloseOnce(child, code, signal = null) {
   if (child.__pi_done) return;
   child.__pi_done = true;
-  child.exitCode = code;
-  child.signalCode = signal;
   __pi_child_process_state.children.delete(child.pid);
-  child.emit("exit", code, signal);
+  __emitExitOnce(child, code, signal);
   child.emit("close", code, signal);
 }
 
 function __makeOutputPipes(child, stdio) {
-  child.stdout = stdio[1] === "pipe" ? __makeEmitter() : null;
-  child.stderr = stdio[2] === "pipe" ? __makeEmitter() : null;
-  const streams = { stdout: child.stdout, stderr: child.stderr };
-  const decoders = new Map();
+  const pipes = new Map();
+  const MAX_PIPE_BACKLOG = 4 * 1024 * 1024;
   let closed = false;
-  for (const stream of Object.values(streams)) {
-    if (!stream) continue;
-    stream.readable = true;
-    stream.readableEnded = false;
-    stream.destroyed = false;
-    stream.closed = false;
-    stream.errored = null;
-    stream.setEncoding = (encoding) => {
-      // Validate before replacing the decoder so a rejected encoding does not
-      // discard a partially received character. Successful calls start fresh.
-      const decoder = new StringDecoder(encoding || "utf8");
-      if (!closed) decoders.set(stream, decoder);
-      stream.encoding = decoder.encoding;
-      return stream;
-    };
+  let onClosed = null;
+  let exitFlushed = false;
+  const settle = () => {
+    if (!closed || !onClosed) return;
+    for (const pipe of pipes.values()) if (!pipe.closed) return;
+    const callback = onClosed;
+    onClosed = null;
+    callback();
+  };
+  const backlogError = () => {
+    const error = new RangeError("Process output exceeds the bounded readable backlog");
+    error.code = "ERR_PI_PROCESS_OUTPUT_LIMIT";
+    return error;
+  };
+  for (const [name, index] of [["stdout", 1], ["stderr", 2]]) {
+    if (stdio[index] !== "pipe") { child[name] = null; continue; }
+    const pipe = { stream: null, ended: false, closed: false };
+    pipe.stream = new Readable({
+      // The native poll owns one outstanding pull for each output. A paused
+      // pipe cannot consume its sibling's demand or suppress write acks.
+      read() {},
+      destroy(error, callback) {
+        pipe.closed = true;
+        callback(error);
+        settle();
+      },
+    });
+    const setEncoding = pipe.stream.setEncoding.bind(pipe.stream);
+    pipe.stream.setEncoding = encoding => setEncoding(encoding || "utf8");
+    pipes.set(name, pipe);
+    child[name] = pipe.stream;
   }
-  return {
-    write(name, chunk) {
-      const stream = streams[name];
-      if (closed || !stream) return;
-      const decoder = decoders.get(stream);
-      const data = decoder
-        ? decoder.write(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk)
-        : chunk;
-      if (data.length > 0) stream.emit("data", data);
+  const output = {
+    demand() {
+      const demand = { stdout: 0, stderr: 0, discardStdout: false, discardStderr: false };
+      for (const [name, pipe] of pipes) {
+        const stream = pipe.stream;
+        if (stream.readableHighWaterMark > MAX_PIPE_BACKLOG && !stream.destroyed) {
+          stream.destroy(backlogError());
+        }
+        demand[name === "stdout" ? "discardStdout" : "discardStderr"] = stream.destroyed;
+        if (closed || pipe.ended || stream.destroyed) continue;
+        const state = stream._readableState;
+        if (state.reading || state.flowing === true || stream._readRequested || stream._readSize > state.length) {
+          demand[name] = Math.min(64 * 1024, Math.max(0, state.highWaterMark - state.length));
+        }
+      }
+      return demand;
     },
-    close(failure) {
+    write(name, chunk) {
+      const pipe = pipes.get(name);
+      if (closed || !pipe || pipe.ended || pipe.stream.destroyed) return;
+      const bytes = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      // The legacy output-only transport pushes without native demand. Bound
+      // its retained bytes explicitly instead of dropping a delayed reader's
+      // data or letting a paused consumer retain an unbounded transcript.
+      if (pipe.stream.readableLength + bytes.length > MAX_PIPE_BACKLOG) throw backlogError();
+      pipe.stream.push(bytes);
+      if (pipe.stream.readableLength > MAX_PIPE_BACKLOG) throw backlogError();
+    },
+    end(name) {
+      const pipe = pipes.get(name);
+      if (!pipe || pipe.ended || pipe.stream.destroyed) return;
+      pipe.ended = true;
+      pipe.stream.push(null);
+    },
+    flushAfterExit() {
+      if (exitFlushed) return;
+      exitFlushed = true;
+      // Node flushes unread stdio after exit. Publish exit first so an exit
+      // listener can attach its reader; then drain untouched pipes so a caller
+      // awaiting only child.close cannot hang on an unread short response.
+      Promise.resolve().then(() => {
+        for (const pipe of pipes.values()) if (!pipe.stream.destroyed) pipe.stream.resume();
+      });
+    },
+    close(failure, callback) {
       if (closed) return;
       closed = true;
-      for (const stream of Object.values(streams)) {
-        if (!stream) continue;
-        const decoder = decoders.get(stream);
-        decoders.delete(stream);
+      onClosed = callback;
+      for (const [name, pipe] of pipes) {
         if (failure) {
-          // A failed or interrupted transport is not EOF. Readline must
-          // reject instead of accepting a truncated final protocol record.
-          stream.errored = failure;
-          stream.destroyed = true;
-          stream.readable = false;
-          stream.emit("error", failure);
+          // Failure is not EOF. Destroy drops buffered bytes and unfinished
+          // decoder state so readline cannot publish a partial protocol record.
+          pipe.stream.destroy(failure);
         } else {
-          if (decoder) {
-            const tail = decoder.end();
-            if (tail.length > 0) stream.emit("data", tail);
-          }
-          stream.readable = false;
-          stream.readableEnded = true;
-          stream.emit("end");
-          stream.destroyed = true;
+          output.end(name);
         }
-        stream.closed = true;
-        stream.emit("close");
       }
+      settle();
     },
   };
+  return output;
 }
 
 function __interruptedOutputError(signal) {
@@ -12304,6 +12347,12 @@ function __spawnPersistent(cmd, argv, opts) {
       child.stdin.emit("finish");
     }
   }
+  function publishExit(code, signal) {
+    if (!spawned || child.__pi_exited) return;
+    removeAbortListener();
+    __emitExitOnce(child, code, signal);
+    output.flushAfterExit();
+  }
   function close(code, signal, error) {
     if (child.__pi_done || closing) return;
     closing = true;
@@ -12320,23 +12369,32 @@ function __spawnPersistent(cmd, argv, opts) {
       child.stdin.destroyed = true;
       child.stdin.closed = true;
     }
-    output.close(failure || (signal ? __interruptedOutputError(signal) : null));
+    publishExit(code, signal);
+    let pipesClosed = false;
+    let errorPublished = false;
+    const finish = () => {
+      pipesClosed = true;
+      if (!errorPublished) return;
+      if (spawned) {
+        __emitCloseOnce(child, code, signal);
+      } else {
+        child.__pi_done = true;
+        child.exitCode = code;
+        child.signalCode = signal;
+        __pi_child_process_state.children.delete(child.pid);
+        child.emit("close", code, signal);
+      }
+    };
+    output.close(failure || (signal ? __interruptedOutputError(signal) : null), finish);
     if (failure && (!abortEmitted || failure !== abortFailure)) {
       if (failure === abortFailure) emitAbort();
       else child.emit("error", failure);
     }
-    if (spawned) {
-      __emitCloseOnce(child, code, signal);
-    } else {
-      child.__pi_done = true;
-      child.exitCode = code;
-      child.signalCode = signal;
-      __pi_child_process_state.children.delete(child.pid);
-      child.emit("close", code, signal);
-    }
+    errorPublished = true;
+    if (pipesClosed) finish();
   }
   function flushInput() {
-    if (!handle || child.__pi_done || abortFailure) return;
+    if (!handle || child.__pi_done || child.__pi_exited || abortFailure) return;
     while (pending.length) {
       const next = pending[0];
       const accepted = next.end
@@ -12348,9 +12406,9 @@ function __spawnPersistent(cmd, argv, opts) {
   }
   function poll() {
     timer = null;
-    if (!handle || child.__pi_done) return;
+    if (!handle || child.__pi_done || closing) return;
     try {
-      const result = JSON.parse(__pi_process_session_poll_native(handle));
+      const result = JSON.parse(__pi_process_session_poll_native(handle, JSON.stringify(output.demand())));
       for (const frame of result.frames || []) {
         if (frame.stream) {
           output.write(frame.stream, Buffer.from(frame.data, "base64"));
@@ -12369,10 +12427,17 @@ function __spawnPersistent(cmd, argv, opts) {
           }
         }
       }
+      if (child.__pi_done || closing) return;
+      if (result.exit) publishExit(result.exit.code ?? null, result.exit.signal ?? null);
       if (result.terminal) {
         const terminal = result.terminal;
         close(terminal.code ?? null, terminal.signal ?? null, terminal.error);
         return;
+      }
+      // A failed terminal must be handled before these flags: flushing a
+      // partial decoder on cancellation would fabricate a final protocol line.
+      if (!abortFailure && !child.killed && !child.signalCode) {
+        for (const name of ["stdout", "stderr"]) if (result.eof?.[name]) output.end(name);
       }
       flushInput();
       if (needsDrain && bufferedBytes < HIGH_WATER && child.stdin) {
@@ -12394,7 +12459,7 @@ function __spawnPersistent(cmd, argv, opts) {
     child.stdin.closed = false;
     child.stdin.write = (chunk, encoding, callback) => {
       if (typeof encoding === "function") { callback = encoding; encoding = undefined; }
-      if (child.stdin.writableEnded || child.stdin.destroyed || child.__pi_done || abortFailure) {
+      if (child.stdin.writableEnded || child.stdin.destroyed || child.__pi_done || child.__pi_exited || abortFailure) {
         const error = pipeError("write after process stdin closed");
         if (typeof callback === "function") Promise.resolve().then(() => callback(error));
         else Promise.resolve().then(() => child.stdin.emit("error", error));
@@ -12458,13 +12523,13 @@ function __spawnPersistent(cmd, argv, opts) {
           ? rejectEnd("ERR_STREAM_ALREADY_FINISHED", "process stdin already finished")
           : rejectEnd("ERR_STREAM_DESTROYED", "process stdin is closed");
       }
-      if (child.stdin.destroyed || child.__pi_done || abortFailure) {
+      if (child.stdin.destroyed || child.__pi_done || child.__pi_exited || abortFailure) {
         return rejectEnd("ERR_STREAM_DESTROYED", "process stdin is closed");
       }
       if (hasChunk) child.stdin.write(chunk, encoding);
       // A synchronous native-write failure may have closed the child while
       // accepting the final chunk. Never enqueue EOF after its close drain.
-      if (child.stdin.destroyed || child.__pi_done || abortFailure) {
+      if (child.stdin.destroyed || child.__pi_done || child.__pi_exited || abortFailure) {
         return rejectEnd("ERR_STREAM_DESTROYED", "process stdin is closed");
       }
       child.stdin.writableEnded = true;
@@ -12478,7 +12543,7 @@ function __spawnPersistent(cmd, argv, opts) {
     };
   }
   child.kill = (signal = "SIGTERM") => {
-    if (child.__pi_done || closing) return false;
+    if (child.__pi_done || child.__pi_exited || closing) return false;
     const requested = String(signal || "SIGTERM");
     if (requested !== "SIGTERM" && requested !== "SIGKILL") throw new Error("Unsupported process signal");
     if (!handle) {
@@ -12592,9 +12657,18 @@ export function spawn(command, args = [], options = {}) {
     // A pipe listener can reenter kill(), attach another reader, or cause a
     // host callback. Fence those paths before publishing terminal events.
     closing = true;
-    output.close(failure);
+    __emitExitOnce(child, code, signal);
+    output.flushAfterExit();
+    let pipesClosed = false;
+    let errorPublished = false;
+    const finish = () => {
+      pipesClosed = true;
+      if (errorPublished) __emitCloseOnce(child, code, signal);
+    };
+    output.close(failure, finish);
     if (reportError) child.emit("error", failure);
-    __emitCloseOnce(child, code, signal);
+    errorPublished = true;
+    if (pipesClosed) finish();
   }
 
   function failed(source) {
@@ -12606,7 +12680,7 @@ export function spawn(command, args = [], options = {}) {
   }
 
   child.kill = (signal = "SIGTERM") => {
-    if (child.__pi_done || closing) return false;
+    if (child.__pi_done || child.__pi_exited || closing) return false;
     const requested = String(signal || "SIGTERM");
     if (
       child.__pi_call_id === null ||
@@ -12636,11 +12710,20 @@ export function spawn(command, args = [], options = {}) {
     if (child.__pi_done || closing || !chunk || typeof chunk !== "object") {
       return;
     }
-    if (child.stdout && chunk.stdout !== undefined && chunk.stdout !== null && chunk.stdout !== "") {
-      output.write("stdout", String(chunk.stdout));
-    }
-    if (child.stderr && chunk.stderr !== undefined && chunk.stderr !== null && chunk.stderr !== "") {
-      output.write("stderr", String(chunk.stderr));
+    try {
+      if (child.stdout && chunk.stdout !== undefined && chunk.stdout !== null && chunk.stdout !== "") {
+        output.write("stdout", String(chunk.stdout));
+      }
+      if (child.stderr && chunk.stderr !== undefined && chunk.stderr !== null && chunk.stderr !== "") {
+        output.write("stderr", String(chunk.stderr));
+      }
+    } catch (error) {
+      // This transport cannot be paused at its host boundary. Retire its
+      // existing request if a delayed reader exhausts the fixed guest budget.
+      if (child.__pi_call_id !== null && typeof __pi_cancel_hostcall_native === "function") {
+        try { child.killed = __pi_cancel_hostcall_native(child.__pi_call_id) || child.killed; } catch (_) {}
+      }
+      failed(error);
     }
   };
   const onChunk = execOptions.onChunk;
@@ -14733,6 +14816,9 @@ function readDirectory(path, opts, limit) {
   return names;
 }
 export function readdirSync(path, opts) { return readDirectory(path, opts); }
+// Recursive adapters use the same bounded, fail-closed scan as fs.watch.
+// This is not a new read capability: readDirectory retains path admission.
+export function __pi_read_watch_directory(path) { return readDirectory(path, undefined, 4096); }
 
 const __fakeStat = {
   isFile() { return false; },
@@ -15097,6 +15183,7 @@ export function openSync(path, flags = "r", _mode) {
     rawPaths: resolution.rawPaths.slice(),
     readable: opts.readable,
     writable: opts.writable,
+    closed: false,
     append: opts.append,
     position: opts.append ? file.bytes.byteLength : 0,
     file,
@@ -15108,7 +15195,15 @@ export function closeSync(fd) {
   // Releasing this virtual handle performs no filesystem I/O. Its owner must
   // be able to discard cached bytes after a path or capability is revoked.
   __pi_vfs.assertFdOwner(entry, entry.readable ? "read" : "write");
-  __pi_vfs.fds.delete(fd);
+  releaseDescriptor(fd, entry);
+}
+function releaseDescriptor(fd, entry) {
+  // Stream cleanup may run after a principal change or lifecycle reset. It
+  // can release only the exact entry it previously claimed.
+  if (entry && __pi_vfs.fds.get(fd) === entry) {
+    __pi_vfs.fds.delete(fd);
+    entry.closed = true;
+  }
 }
 function readableFdEntry(fd) {
   const entry = __pi_vfs.getFdEntry(fd);
@@ -15605,9 +15700,7 @@ export function createReadStream(path, opts) {
   const mode = options.mode;
   const start = options.start;
   const end = options.end === undefined ? Infinity : options.end;
-  if (suppliedFd !== null && (!Number.isSafeInteger(suppliedFd) || suppliedFd < 0)) {
-    throw new TypeError("read stream fd must be a nonnegative integer");
-  }
+  const handleDescriptor = streamFileHandle(suppliedFd);
   if (typeof autoClose !== "boolean") {
     throw new TypeError("read stream autoClose must be a boolean");
   }
@@ -15632,13 +15725,7 @@ export function createReadStream(path, opts) {
     ownedFd = null;
     fdEntry = null;
     try {
-      if (fd === null || __pi_vfs.fds.get(fd) !== entry) return;
-      try { closeSync(fd); }
-      finally {
-        // Cleanup may run under a different principal or after lifecycle
-        // scrubbing. Release only this stream's exact descriptor entry.
-        if (__pi_vfs.fds.get(fd) === entry) __pi_vfs.fds.delete(fd);
-      }
+      releaseDescriptor(fd, entry);
     } finally {
       // A frozen or throwing public field cannot prevent private cleanup.
       try { stream.fd = null; } catch (_) {}
@@ -15697,11 +15784,12 @@ export function createReadStream(path, opts) {
   if (suppliedFd !== null) {
     // Claim only a descriptor belonging to this creator, including when the
     // stream is destroyed before its first pull.
-    const entry = __pi_vfs.getFdEntry(suppliedFd);
+    const fd = handleDescriptor ? handleDescriptor() : suppliedFd;
+    const entry = __pi_vfs.getFdEntry(fd);
     __pi_vfs.assertFdOwner(entry, "read");
-    ownedFd = suppliedFd;
+    ownedFd = fd;
     fdEntry = entry;
-    stream.fd = suppliedFd;
+    stream.fd = fd;
   }
   return stream;
 }
@@ -15723,9 +15811,7 @@ export function createWriteStream(path, opts) {
   if (typeof autoClose !== "boolean") {
     throw new TypeError("write stream autoClose must be a boolean");
   }
-  if (suppliedFd !== null && (!Number.isSafeInteger(suppliedFd) || suppliedFd < 0)) {
-    throw new TypeError("write stream fd must be a nonnegative integer");
-  }
+  const handleDescriptor = streamFileHandle(suppliedFd);
   const owner = { extensionId: __pi_vfs.currentExtensionId() };
   // Supplied descriptors ignore path, including its coercion and authority.
   const sourcePath = suppliedFd === null
@@ -15742,10 +15828,11 @@ export function createWriteStream(path, opts) {
     if (closed) throw new Error("EBADF: write stream descriptor is closed");
     if (fd === null) {
       if (suppliedFd !== null) {
-        const entry = __pi_vfs.getFdEntry(suppliedFd);
+        const descriptor = handleDescriptor ? handleDescriptor() : suppliedFd;
+        const entry = __pi_vfs.getFdEntry(descriptor);
         // Never claim a foreign handle, even for error-path cleanup.
         __pi_vfs.assertFdOwner(entry, "write");
-        fd = suppliedFd;
+        fd = descriptor;
         fdEntry = entry;
       } else {
         fd = openSync(sourcePath, flags, options.mode);
@@ -15765,11 +15852,7 @@ export function createWriteStream(path, opts) {
     if (closed) return;
     closed = true;
     try {
-      if (fd === null || __pi_vfs.fds.get(fd) !== fdEntry) return;
-      try { closeSync(fd); }
-      finally {
-        if (__pi_vfs.fds.get(fd) === fdEntry) __pi_vfs.fds.delete(fd);
-      }
+      releaseDescriptor(fd, fdEntry);
     } finally {
       fd = null;
       fdEntry = null;
@@ -15821,8 +15904,6 @@ export function createWriteStream(path, opts) {
     const enc = typeof chunkEncoding === "string" ? chunkEncoding : encoding;
     return baseWrite.call(this, chunk, enc, cb);
   };
-  stream.cork = () => stream;
-  stream.uncork = () => stream;
   // Validate Writable options before opening/truncating any file. Open errors
   // are observable by listeners attached immediately after construction.
   try { requireOpen(); }
@@ -16044,6 +16125,13 @@ export function access(_path, modeOrCb, cb) {
 const fileHandleDescriptors = new WeakMap();
 const getFileHandle = fileHandleDescriptors.get.bind(fileHandleDescriptors);
 const setFileHandle = fileHandleDescriptors.set.bind(fileHandleDescriptors);
+function streamFileHandle(fd) {
+  const descriptor = getFileHandle(fd);
+  if (fd !== null && !descriptor && (!Number.isSafeInteger(fd) || fd < 0)) {
+    throw new TypeError("stream fd must be a nonnegative integer or an open FileHandle");
+  }
+  return descriptor;
+}
 function promiseFileTarget(path) {
   const descriptor = getFileHandle(path);
   if (descriptor) return descriptor();
@@ -16054,15 +16142,23 @@ function promiseFileTarget(path) {
 }
 function makeFileHandle(fd) {
   const fdEntry = __pi_vfs.getFdEntry(fd);
-  let closed = false;
+  let publicFd = fd;
   const requireOpen = () => {
-    if (closed || __pi_vfs.fds.get(fd) !== fdEntry) {
+    if (__pi_vfs.fds.get(fd) !== fdEntry) {
       throw new Error(`EBADF: bad file descriptor, fd ${String(fd)}`);
     }
     return fdEntry;
   };
+  // Always bind streams to this private identity, even if options contain fd
+  // or the public handle.fd was replaced. Stream construction rechecks it
+  // after reading user options and before taking ownership.
+  const streamOptions = opts => typeof opts === "string"
+    ? { encoding: opts, fd: handle } : { ...opts, fd: handle };
   const handle = {
-    fd,
+    get fd() { return fdEntry.closed ? -1 : publicFd; },
+    set fd(value) { publicFd = value; },
+    createReadStream(opts) { return createReadStream(null, streamOptions(opts)); },
+    createWriteStream(opts) { return createWriteStream(null, streamOptions(opts)); },
     async readFile(opts) { requireOpen(); return readFileSync(fd, opts); },
     async writeFile(data, opts) { requireOpen(); writeFileSync(fd, data, opts); },
     async appendFile(data, opts) { requireOpen(); appendFileSync(fd, data, opts); },
@@ -16082,9 +16178,9 @@ function makeFileHandle(fd) {
     async sync() { __pi_vfs.authorizeFdWrite(requireOpen()); },
     async datasync() { __pi_vfs.authorizeFdWrite(requireOpen()); },
     async close() {
+      if (fdEntry.closed) return;
       requireOpen();
       closeSync(fd);
-      closed = true;
     },
   };
   setFileHandle(handle, () => { requireOpen(); return fd; });
@@ -17861,7 +17957,7 @@ class Readable extends Stream {
       this._wakeRead();
       return false;
     }
-    const bytes = __normalizeChunk(chunk, null);
+    const bytes = this._readableState.objectMode ? chunk : __normalizeChunk(chunk, null);
     if (!this._readableState.objectMode) {
       if (bytes === undefined || ((typeof bytes === "string" || bytes instanceof Uint8Array) && bytes.length === 0)) {
         // Empty bytes do not complete an outstanding _read(). Re-entering
@@ -18227,7 +18323,10 @@ class Readable extends Stream {
   }
 
   static from(iterable, opts = {}) {
-    const iterator = iterable?.[Symbol.asyncIterator]?.() || iterable?.[Symbol.iterator]?.();
+    // Node treats a Buffer or string as a single payload. Iterating a Buffer
+    // would deliver numbers to object-mode consumers and fail byte-mode pipes.
+    const source = typeof iterable === "string" || Buffer.isBuffer(iterable) ? [iterable] : iterable;
+    const iterator = source?.[Symbol.asyncIterator]?.() || source?.[Symbol.iterator]?.();
     if (!iterator || typeof iterator.next !== "function") {
       throw new TypeError("Readable.from expects an iterable");
     }
@@ -18278,6 +18377,9 @@ class Readable extends Stream {
           // late rejection must not escape after close or be left unhandled.
           const chunk = await item.value;
           if (readable.destroyed) break;
+          if (chunk === null) {
+            throw __streamError("ERR_STREAM_NULL_VALUES", "May not write null values to stream");
+          }
           readable.push(chunk);
         }
       } catch (err) {
@@ -18331,6 +18433,11 @@ class Readable extends Stream {
         catch (cause) { done(cause); }
       }, cause => callback(error || __streamToError(cause)));
     };
+    // A failed producer must wake an idle or backpressured Node consumer.
+    // Keep successful EOF demand-driven: a final read may still own a chunk.
+    reader.closed?.catch(error => {
+      if (!released && !readable.destroyed) readable.destroy(__streamToError(error));
+    });
     (async () => {
       try {
         while (await readable._waitForRead()) {
@@ -18342,16 +18449,22 @@ class Readable extends Stream {
             readable.push(null);
             break;
           }
+          // A Web stream may carry null as data, but Node reserves it for
+          // EOF. Refuse explicitly instead of silently truncating a pipeline.
+          if (value === null) {
+            throw __streamError("ERR_STREAM_NULL_VALUES", "May not write null values to stream");
+          }
           // Decoding belongs to push(), whose decoder retains partial
           // characters across reads and flushes them only at EOF.
-          const normalized = __normalizeChunk(value, null);
+          const normalized = opts.objectMode ? value : __normalizeChunk(value, null);
           const chunk = !opts.objectMode && typeof normalized !== 'string' &&
               typeof Buffer !== 'undefined' && !Buffer.isBuffer(normalized)
             ? Buffer.from(normalized)
             : normalized;
           // A consumer can pause while reader.read() is pending. Retain at
-          // most that one in-flight chunk, under the existing byte bound.
-          if (readable._readableState.flowing !== true &&
+          // most that one in-flight chunk. Object queues count chunks, so
+          // arbitrary object values must not be inspected for byte length.
+          if (!opts.objectMode && readable._readableState.flowing !== true &&
               (chunk.byteLength || chunk.length || 0) > 1024 * 1024) {
             throw new Error('Readable.fromWeb buffer exceeds 1 MiB without a consumer');
           }
@@ -18521,6 +18634,15 @@ function __maybeDestroyStream(stream) {
       (!stream._writableState || stream._writableState.finished)) stream.destroy();
 }
 
+function __writableEncoding(encoding) {
+  if (typeof encoding !== "string" || !Buffer.isEncoding(encoding)) {
+    const error = new TypeError("Unknown encoding: " + String(encoding));
+    error.code = "ERR_UNKNOWN_ENCODING";
+    throw error;
+  }
+  return encoding;
+}
+
 function __initWritable(stream, opts) {
   const objectMode = !!(opts.writableObjectMode ?? opts.objectMode);
   const highWaterMark = opts.writableHighWaterMark ?? opts.highWaterMark ?? (objectMode ? 16 : 16384);
@@ -18529,12 +18651,15 @@ function __initWritable(stream, opts) {
   }
   stream._writableState = {
     ended: false, finished: false, finalizing: false, error: null,
-    queue: [], active: null, length: 0, needDrain: false,
+    queue: [], active: null, length: 0, needDrain: false, corked: 0,
+    decodeStrings: opts.decodeStrings !== false,
+    defaultEncoding: __writableEncoding(opts.defaultEncoding ?? "utf8"),
     highWaterMark, objectMode, endCallbacks: [],
   };
   stream.writable = true;
   stream._autoDestroy = opts.autoDestroy !== false;
   stream._writeImpl = typeof opts.write === "function" ? opts.write.bind(stream) : null;
+  if (typeof opts.writev === "function") stream._writev = opts.writev;
   stream._finalImpl = typeof opts.final === "function" ? opts.final.bind(stream) : null;
 }
 
@@ -18560,6 +18685,7 @@ function __abortWrites(stream, error) {
   if (state.active) pending.unshift(state.active);
   state.active = null;
   state.length = 0;
+  state.corked = 0;
   state.needDrain = false;
   const callbacks = state.endCallbacks.splice(0);
   for (const entry of pending) __settleWrite(entry, state.error);
@@ -18589,10 +18715,38 @@ function __finishWritable(stream) {
   catch (error) { done(error); }
 }
 
+function __writableChunk(state, chunk, encoding) {
+  if (chunk === null) {
+    const error = new TypeError("May not write null values to stream");
+    error.code = "ERR_STREAM_NULL_VALUES";
+    throw error;
+  }
+  if (state.objectMode) return { chunk, encoding, size: 1 };
+  if (typeof chunk === "string") {
+    encoding = __writableEncoding(encoding || state.defaultEncoding);
+    if (state.decodeStrings) chunk = Buffer.from(chunk, encoding);
+  } else if (!ArrayBuffer.isView(chunk)) {
+    const error = new TypeError("writable chunk must be a string or byte buffer");
+    error.code = "ERR_INVALID_ARG_TYPE";
+    throw error;
+  }
+  if (ArrayBuffer.isView(chunk)) {
+    if (!Buffer.isBuffer(chunk)) chunk = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    encoding = "buffer";
+  }
+  const size = typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
+  return { chunk, encoding, size };
+}
+
 function __drainWrites(stream) {
   const state = stream._writableState;
-  if (state.active || state.error || stream.destroyed) return;
-  const entry = state.queue.shift();
+  if (state.active || state.corked || state.error || stream.destroyed) return;
+  const batch = state.queue.length > 1 && typeof stream._writev === "function"
+    ? state.queue.splice(0) : null;
+  const entry = batch ? {
+    size: state.length,
+    callback(error) { for (const item of batch) __settleWrite(item, error); },
+  } : state.queue.shift();
   if (!entry) {
     if (state.ended) __finishWritable(stream);
     else if (state.needDrain) {
@@ -18617,7 +18771,10 @@ function __drainWrites(stream) {
       __drainWrites(stream);
     });
   };
-  try { stream._write(entry.chunk, entry.encoding, done); }
+  try {
+    if (batch) stream._writev(batch.map(({ chunk, encoding }) => ({ chunk, encoding })), done);
+    else stream._write(entry.chunk, entry.encoding, done);
+  }
   catch (error) { done(error); }
 }
 
@@ -18634,8 +18791,21 @@ class Writable extends Stream {
   get writableHighWaterMark() { return this._writableState.highWaterMark; }
   get writableObjectMode() { return this._writableState.objectMode; }
 
+  get writableCorked() { return this._writableState.corked; }
+
+  cork() {
+    if (!this.destroyed && !this.writableEnded) this._writableState.corked++;
+  }
+
+  uncork() {
+    if (this._writableState.corked > 0 && --this._writableState.corked === 0) __drainWrites(this);
+  }
+
   _write(chunk, encoding, callback) {
     if (this._writeImpl) this._writeImpl(chunk, encoding, callback);
+    else if (typeof this._writev === "function") {
+      this._writev([{ chunk, encoding }], callback);
+    }
     else callback(null);
   }
 
@@ -18648,6 +18818,10 @@ class Writable extends Stream {
     const cb = typeof encoding === "function" ? encoding : callback;
     const enc = typeof encoding === "string" ? encoding : undefined;
     const state = this._writableState;
+    // Admit and decode before changing queue ownership. Scalar hooks and
+    // vectored batches must receive the same bytes; delaying normalization
+    // until _writev made ordinary Transform/PassThrough corrupt encoded text.
+    const entry = __writableChunk(state, chunk, enc);
     if (this.destroyed || state.ended || state.error) {
       const error = state.error || this.errored || (this.destroyed
         ? __streamError("ERR_STREAM_DESTROYED", "stream destroyed")
@@ -18658,14 +18832,10 @@ class Writable extends Stream {
       });
       return false;
     }
-    const size = state.objectMode ? 1 : typeof chunk === "string"
-      ? (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function"
-        ? Buffer.byteLength(chunk, enc) : new TextEncoder().encode(chunk).byteLength)
-      : (chunk && chunk.byteLength) || 1;
-    state.length += size;
+    state.length += entry.size;
     const writable = state.length < state.highWaterMark;
     if (!writable) state.needDrain = true;
-    state.queue.push({ chunk, encoding: enc, callback: cb, size, settled: false });
+    state.queue.push({ ...entry, callback: cb, settled: false });
     __drainWrites(this);
     return writable;
   }
@@ -18688,9 +18858,18 @@ class Writable extends Stream {
       __streamQueueMicrotask(() => __writeCallback(cb, error));
       return this;
     }
-    if (typeof cb === "function") state.endCallbacks.push(cb);
     if (chunk !== undefined && chunk !== null) this.write(chunk, enc);
+    // A rejected final chunk owns no completion callback. Conversely, a
+    // synchronous write hook may already have destroyed the stream, so its
+    // end callback must observe that failure rather than enter a dead queue.
+    if (state.error || this.destroyed) {
+      const error = state.error || this.errored || __streamError("ERR_STREAM_DESTROYED", "stream destroyed");
+      __streamQueueMicrotask(() => __writeCallback(cb, error));
+      return this;
+    }
+    if (typeof cb === "function") state.endCallbacks.push(cb);
     state.ended = true;
+    state.corked = 0;
     this.writable = false;
     __drainWrites(this);
     return this;
@@ -18702,6 +18881,7 @@ class Writable extends Stream {
     }
     let writer;
     let released = false;
+    let closing = false;
     const release = () => {
       if (released) return;
       released = true;
@@ -18715,6 +18895,7 @@ class Writable extends Stream {
           .catch((err) => callback(__streamToError(err)));
       },
       final(callback) {
+        closing = true;
         Promise.resolve().then(() => writer.close())
           .then(() => {
             release();
@@ -18731,6 +18912,13 @@ class Writable extends Stream {
     });
     // Validate options before taking exclusive ownership of the Web writer.
     writer = webWritable.getWriter();
+    writer.closed?.then(() => {
+      if (!closing && !released && !writable.destroyed) {
+        writable.destroy(__streamError("ERR_STREAM_PREMATURE_CLOSE", "Web writable closed before end"));
+      }
+    }, error => {
+      if (!released && !writable.destroyed) writable.destroy(__streamToError(error));
+    });
     return writable;
   }
 
@@ -18929,6 +19117,10 @@ class Duplex extends Readable {
   get writableNeedDrain() { return this._writableState.needDrain; }
   get writableHighWaterMark() { return this._writableState.highWaterMark; }
   get writableObjectMode() { return this._writableState.objectMode; }
+
+  get writableCorked() { return this._writableState.corked; }
+  cork() { Writable.prototype.cork.call(this); }
+  uncork() { Writable.prototype.uncork.call(this); }
 
   _write(chunk, encoding, callback) {
     return Writable.prototype._write.call(this, chunk, encoding, callback);
@@ -19177,36 +19369,65 @@ function __streamPipeline(args, callback, signal) {
   __streamValidateSignal(signal);
   const streams = args.length === 1 && Array.isArray(args[0]) ? args[0].slice() : args;
   if (streams.length < 2) throw new Error("pipeline requires at least two streams");
-  const first = streams[0];
-  const iterable = first && typeof first.pipe !== "function" &&
-    (typeof first[Symbol.asyncIterator] === "function" || typeof first[Symbol.iterator] === "function");
-  // Validate the whole chain before acquiring an iterator or connecting any
-  // stages. An invalid later destination must not start consuming a source.
+  const stages = [];
+  const webReaders = new Set();
+  const webWriters = new Set();
+  const webPort = (port, used, index) => {
+    if (port.locked === true) throw new TypeError(`pipeline Web stage at index ${index} is locked`);
+    if (used.has(port)) throw new TypeError(`pipeline Web stage at index ${index} is reused`);
+    used.add(port);
+    return port;
+  };
+  // Validate every role, lock and repeated Web endpoint before acquiring any
+  // reader, writer or iterator. A rejected chain must not consume its source.
   for (let index = 0; index < streams.length; index++) {
     const stream = streams[index];
-    if (index === 0 && iterable) continue;
-    if (!stream || typeof stream.on !== "function" || typeof stream.removeListener !== "function") {
-      throw new TypeError(`pipeline stage at index ${index} is not a stream`);
+    const readable = index < streams.length - 1;
+    const writable = index > 0;
+    if (stream && typeof stream.on === "function" && typeof stream.removeListener === "function") {
+      if (readable && typeof stream.pipe !== "function") {
+        throw new TypeError(`pipeline source at index ${index} is not readable`);
+      }
+      if (writable && (typeof stream.write !== "function" || typeof stream.end !== "function")) {
+        throw new TypeError(`pipeline destination at index ${index} is not writable`);
+      }
+      stages.push({ node: stream, readable, writable, input: stream, output: stream });
+      continue;
     }
-    if (index < streams.length - 1 && typeof stream.pipe !== "function") {
-      throw new TypeError(`pipeline source at index ${index} is not readable`);
+    const webReadable = typeof stream?.getReader === "function" ? stream : stream?.readable;
+    const webWritable = typeof stream?.getWriter === "function" ? stream : stream?.writable;
+    const hasWebReader = typeof webReadable?.getReader === "function";
+    const hasWebWriter = typeof webWritable?.getWriter === "function";
+    if (hasWebReader || hasWebWriter) {
+      if ((readable && !hasWebReader) || (writable && !hasWebWriter)) {
+        throw new TypeError(`pipeline Web stage at index ${index} lacks its required readable or writable side`);
+      }
+      stages.push({
+        webReadable: readable ? webPort(webReadable, webReaders, index) : null,
+        webWritable: writable ? webPort(webWritable, webWriters, index) : null,
+      });
+      continue;
     }
-    if (index > 0 && (typeof stream.write !== "function" || typeof stream.end !== "function")) {
-      throw new TypeError(`pipeline destination at index ${index} is not writable`);
+    if (index === 0 && stream && (typeof stream[Symbol.asyncIterator] === "function" ||
+        typeof stream[Symbol.iterator] === "function")) {
+      stages.push({ iterable: stream });
+      continue;
     }
+    throw new TypeError(`pipeline stage at index ${index} is not a stream`);
   }
-  // Before admission, even acquiring an iterator can open a resource.
-  const skipSource = iterable && signal?.aborted;
-  if (iterable && !skipSource) streams[0] = Readable.from(first);
   const last = streams[streams.length - 1];
   const records = [];
-  for (let index = skipSource ? 1 : 0; index < streams.length; index++) {
-    const stream = streams[index];
-    records.push({
-      stream, readable: index < streams.length - 1, writable: index > 0,
+  const recordFor = (stream, readable, writable) => {
+    const record = {
+      stream, readable, writable,
       complete: false, closed: stream.closed === true, waitClose: false,
       observer: null, onError: null, onClose: null,
-    });
+    };
+    records.push(record);
+    return record;
+  };
+  for (const stage of stages) {
+    if (stage.node) recordFor(stage.node, stage.readable, stage.writable);
   }
   const connections = [];
   let failure = null;
@@ -19268,21 +19489,52 @@ function __streamPipeline(args, callback, signal) {
     maybeComplete();
   };
   const onAbort = () => { if (signal.aborted) fail(__streamAbortError(signal)); };
+  const guard = (record) => {
+    record.onError = (error) => fail(error);
+    record.onClose = () => { record.closed = true; maybeComplete(); };
+    record.stream.on("error", record.onError);
+    record.stream.on("close", record.onClose);
+  };
+  const observe = (record) => {
+    record.observer = __observeStreamCompletion(record.stream, record, (error) => {
+      if (error) { fail(error); return; }
+      record.complete = true;
+      maybeComplete();
+    });
+  };
+  const own = (stream, readable, writable) => {
+    // Record ownership before any listener operation can fail. Earlier
+    // adapters remain guarded if a later getReader/getWriter throws.
+    const record = recordFor(stream, readable, writable);
+    guard(record);
+    observe(record);
+    return stream;
+  };
   try {
     // Ownership guards outlive each completion observer. In particular, a
     // peer's asynchronous _destroy error must remain observed until close.
-    for (const record of records) {
-      record.onError = (error) => fail(error);
-      record.onClose = () => { record.closed = true; maybeComplete(); };
-      record.stream.on("error", record.onError);
-      record.stream.on("close", record.onClose);
-    }
-    for (const record of records) {
-      record.observer = __observeStreamCompletion(record.stream, record, (error) => {
-        if (error) { fail(error); return; }
-        record.complete = true;
-        maybeComplete();
-      });
+    for (const record of records) guard(record);
+    for (const record of records) observe(record);
+    // An already-aborted request owns supplied Node streams but must not
+    // acquire Web locks or an iterable's resources merely to cancel them.
+    if (!signal?.aborted) for (const stage of stages) {
+      // Acquiring a user-supplied iterator or reader can synchronously abort.
+      // Stop acquiring resources; the signal handler below owns teardown.
+      if (failure || signal?.aborted) break;
+      if (stage.iterable) {
+        const first = stage.iterable;
+        // Raw pipeline iterables preserve iteration semantics; only the
+        // public Readable.from() treats strings and Buffers as one payload.
+        const source = typeof first === "string" || Buffer.isBuffer(first) ? first[Symbol.iterator]() : first;
+        stage.output = own(Readable.from(source), true, false);
+      } else if (!stage.node) {
+        // Object mode preserves Web values and typed-array views. Each
+        // adapter still bounds its queue and pulls only under downstream
+        // demand. The Web transform itself connects these two owned sides.
+        if (stage.webReadable) stage.output = own(Readable.fromWeb(stage.webReadable, { objectMode: true }), true, false);
+        if (failure || signal?.aborted) break;
+        if (stage.webWritable) stage.input = own(Writable.fromWeb(stage.webWritable, { objectMode: true, decodeStrings: false }), false, true);
+      }
     }
     for (const record of records) {
       if (record.stream.errored) { fail(record.stream.errored); break; }
@@ -19297,9 +19549,9 @@ function __streamPipeline(args, callback, signal) {
       signal.addEventListener("abort", onAbort);
       if (signal.aborted) onAbort();
     }
-    for (let index = 0; !failure && index < streams.length - 1; index++) {
-      const source = streams[index];
-      const destination = streams[index + 1];
+    for (let index = 0; !failure && index < stages.length - 1; index++) {
+      const source = stages[index].output;
+      const destination = stages[index + 1].input;
       connections.push([source, destination]);
       source.pipe(destination);
       if (source instanceof Readable && source.readableEnded &&
@@ -19610,21 +19862,31 @@ export default { connect, createServer, TLSSocket, DEFAULT_MIN_VERSION, DEFAULT_
         .to_string(),
     );
 
-    // node:zlib - demand-driven gzip/gunzip subset; stream/Brotli APIs are unavailable.
+    // node:zlib - bounded native streaming codecs plus whole-buffer gzip/gunzip.
     modules.insert(
         "node:zlib".to_string(),
         compressed_js_literal!(r"
 import { Buffer } from 'node:buffer';
+import { Transform } from 'node:stream';
 
-const constants = {
+export const constants = {
+  Z_NO_FLUSH: 0,
+  Z_PARTIAL_FLUSH: 1,
+  Z_SYNC_FLUSH: 2,
+  Z_FULL_FLUSH: 3,
+  Z_FINISH: 4,
+  Z_BLOCK: 5,
   Z_NO_COMPRESSION: 0,
   Z_BEST_SPEED: 1,
   Z_BEST_COMPRESSION: 9,
   Z_DEFAULT_COMPRESSION: -1,
+  Z_DEFAULT_STRATEGY: 0,
 };
 
 function unsupported(name) {
-  throw new Error(`node:zlib.${name} is not available in PiJS`);
+  const error = new Error('node:zlib.' + name + ' is not available in PiJS');
+  error.code = 'ERR_PI_SHIM_UNSUPPORTED_OPERATION';
+  throw error;
 }
 
 function toBuffer(value) {
@@ -19645,56 +19907,209 @@ function runNative(name, buffer) {
   const nativeName = name === 'gzip' ? '__pi_zlib_gzip_native' : '__pi_zlib_gunzip_native';
   const native = globalThis[nativeName];
   if (typeof native !== 'function') {
-    throw new Error(`node:zlib.${name} native helper is not available in PiJS`);
+    throw new Error('node:zlib.' + name + ' native helper is not available in PiJS');
   }
   return fromBase64(native(toBuffer(buffer)));
 }
 
 function normalizeCallback(options, callback) {
   const cb = typeof options === 'function' ? options : callback;
-  if (typeof cb !== 'function') {
-    throw new TypeError('node:zlib callback must be a function');
-  }
+  if (typeof cb !== 'function') throw new TypeError('node:zlib callback must be a function');
   return cb;
 }
 
-function scheduleCallback(callback, err, result) {
-  const enqueue = typeof queueMicrotask === 'function'
-    ? queueMicrotask
-    : (fn) => Promise.resolve().then(fn);
-  enqueue(() => callback(err, result));
-}
+const enqueue = typeof queueMicrotask === 'function'
+  ? queueMicrotask : (fn) => Promise.resolve().then(fn);
+function scheduleCallback(callback, err, result) { enqueue(() => callback(err, result)); }
 
-export function gzipSync(buffer, _options) {
-  return runNative('gzip', buffer);
-}
-
-export function gunzipSync(buffer, _options) {
-  return runNative('gunzip', buffer);
-}
-
+export function gzipSync(buffer, _options) { return runNative('gzip', buffer); }
+export function gunzipSync(buffer, _options) { return runNative('gunzip', buffer); }
 export function gzip(buffer, options, callback) {
   const cb = normalizeCallback(options, callback);
-  try {
-    scheduleCallback(cb, null, gzipSync(buffer, typeof options === 'function' ? undefined : options));
-  } catch (err) {
-    scheduleCallback(cb, err);
-  }
+  try { scheduleCallback(cb, null, gzipSync(buffer, typeof options === 'function' ? undefined : options)); }
+  catch (err) { scheduleCallback(cb, err); }
 }
-
 export function gunzip(buffer, options, callback) {
   const cb = normalizeCallback(options, callback);
-  try {
-    scheduleCallback(cb, null, gunzipSync(buffer, typeof options === 'function' ? undefined : options));
-  } catch (err) {
-    scheduleCallback(cb, err);
+  try { scheduleCallback(cb, null, gunzipSync(buffer, typeof options === 'function' ? undefined : options)); }
+  catch (err) { scheduleCallback(cb, err); }
+}
+
+function optionError(message) {
+  const error = new RangeError(message);
+  error.code = 'ERR_OUT_OF_RANGE';
+  return error;
+}
+
+function flushMode(value) {
+  if (value !== 0 && value !== 2 && value !== 3) {
+    throw optionError('PiJS compression flush must be Z_NO_FLUSH, Z_SYNC_FLUSH, or Z_FULL_FLUSH');
+  }
+  return value;
+}
+
+function streamOptions(options) {
+  if (options === undefined) options = {};
+  if (!options || typeof options !== 'object') throw new TypeError('Expected zlib options');
+  const result = { ...options };
+  result.level = result.level === undefined ? -1 : result.level;
+  result.chunkSize = result.chunkSize === undefined ? 16384 : result.chunkSize;
+  result.flush = flushMode(result.flush === undefined ? 0 : result.flush);
+  if (!Number.isInteger(result.level) || result.level < -1 || result.level > 9) {
+    throw optionError('Compression level must be an integer from -1 through 9');
+  }
+  if (!Number.isInteger(result.chunkSize) || result.chunkSize < 64 || result.chunkSize > 65536) {
+    throw optionError('PiJS compression chunkSize must be an integer from 64 through 65536');
+  }
+  if (result.finishFlush !== undefined && result.finishFlush !== 4) {
+    throw optionError('PiJS compression requires Z_FINISH at end of input');
+  }
+  if (result.windowBits !== undefined && result.windowBits !== 15) unsupported('windowBits other than 15');
+  if (result.memLevel !== undefined && result.memLevel !== 8) unsupported('memLevel other than 8');
+  if (result.strategy !== undefined && result.strategy !== 0) unsupported('non-default strategy');
+  if (result.dictionary !== undefined) unsupported('dictionary');
+  if (result.objectMode || result.readableObjectMode || result.writableObjectMode || result.decodeStrings === false) {
+    throw new TypeError('Compression streams require binary mode and string decoding');
+  }
+  if (result.signal !== undefined && (!result.signal || typeof result.signal.aborted !== 'boolean' ||
+      typeof result.signal.addEventListener !== 'function' || typeof result.signal.removeEventListener !== 'function')) {
+    throw new TypeError('Expected an AbortSignal');
+  }
+  return result;
+}
+
+function abortError(signal) {
+  const error = new Error('The operation was aborted');
+  error.name = 'AbortError';
+  error.code = 'ABORT_ERR';
+  error.cause = signal.reason;
+  return error;
+}
+
+const createNative = globalThis.__pi_compression_create_native;
+class ZlibTransform extends Transform {
+  constructor(format, decode, concatenate, options) {
+    const opts = streamOptions(options);
+    super({ ...opts, decodeStrings: true, objectMode: false, readableObjectMode: false, writableObjectMode: false });
+    this._codecWork = null;
+    this._codecPumpQueued = false;
+    this._codecFlush = opts.flush;
+    this._codecMarkers = new WeakMap();
+    this._codecBytesWritten = 0;
+    this._codecSignal = opts.signal;
+    this._codecAbort = () => { if (this._codecSignal.aborted) this.destroy(abortError(this._codecSignal)); };
+    this._codec = opts.signal?.aborted ? null : createNative(format, decode, concatenate, opts.level, opts.chunkSize);
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', this._codecAbort, { once: true });
+      if (opts.signal.aborted) enqueue(this._codecAbort);
+    }
+  }
+
+  get bytesWritten() { return this._codecBytesWritten; }
+
+  _closeCodec() {
+    const codec = this._codec;
+    this._codec = null;
+    if (codec) codec.close();
+  }
+
+  _startCodec(bytes, flush, callback) {
+    if (this._codecSignal?.aborted) { callback(abortError(this._codecSignal)); return; }
+    if (bytes.byteLength > 16 * 1024 * 1024 - this._codecBytesWritten) {
+      const error = new RangeError('Compression input exceeds the 16 MiB stream limit');
+      error.code = 'ERR_PI_COMPRESSION_LIMIT';
+      callback(error);
+      return;
+    }
+    this._codecWork = { bytes, offset: 0, flush, callback };
+    this._pumpCodec();
+  }
+
+  _pumpCodec() {
+    if (this._codecPumpQueued || !this._codecWork || this.destroyed) return;
+    const state = this._readableState;
+    if (state.length > 0 && state.length >= state.highWaterMark) return;
+    this._codecPumpQueued = true;
+    enqueue(() => {
+      this._codecPumpQueued = false;
+      const work = this._codecWork;
+      if (!work || this.destroyed) return;
+      try {
+        const end = Math.min(work.bytes.byteLength, work.offset + 65536);
+        const flush = end === work.bytes.byteLength ? work.flush : 0;
+        const result = this._codec.step(work.bytes.subarray(work.offset, end), flush);
+        work.offset += result.consumed;
+        this._codecBytesWritten += result.consumed;
+        if (result.output.byteLength) {
+          this.push(Buffer.from(result.output.buffer, result.output.byteOffset, result.output.byteLength));
+        }
+        if (this.destroyed || this._codecWork !== work) return;
+        if (work.offset === work.bytes.byteLength && !result.pending) {
+          this._codecWork = null;
+          if (work.flush === 4) this._closeCodec();
+          work.callback(null);
+        }
+        this._pumpCodec();
+      } catch (error) {
+        this._codecWork = null;
+        try { this._closeCodec(); } catch (_) {}
+        work.callback(error);
+      }
+    });
+  }
+
+  _transform(chunk, encoding, callback) {
+    const mode = this._codecMarkers.get(chunk);
+    if (mode !== undefined) this._codecMarkers.delete(chunk);
+    this._startCodec(chunk, mode === undefined ? this._codecFlush : mode, callback);
+  }
+
+  _flush(callback) { this._startCodec(Buffer.alloc(0), 4, callback); }
+
+  _read() {
+    super._read();
+    this._pumpCodec();
+  }
+
+  _destroy(error, callback) {
+    this._codecWork = null;
+    this._codecSignal?.removeEventListener('abort', this._codecAbort);
+    try { this._closeCodec(); }
+    catch (failure) { error = error || failure; }
+    super._destroy(error, callback);
+  }
+
+  flush(kind, callback) {
+    if (typeof kind === 'function') { callback = kind; kind = undefined; }
+    const mode = flushMode(kind === undefined ? 3 : kind);
+    if (callback !== undefined && typeof callback !== 'function') throw new TypeError('Expected a flush callback');
+    const marker = Buffer.alloc(0);
+    this._codecMarkers.set(marker, mode);
+    this.write(marker, callback);
+  }
+
+  close(callback) {
+    if (callback !== undefined && typeof callback !== 'function') throw new TypeError('Expected a close callback');
+    if (callback) {
+      if (this.closed) enqueue(callback);
+      else this.once('close', callback);
+    }
+    this.destroy();
   }
 }
 
-export function createGzip() { unsupported('createGzip'); }
-export function createGunzip() { unsupported('createGunzip'); }
-export function createDeflate() { unsupported('createDeflate'); }
-export function createInflate() { unsupported('createInflate'); }
+export class Gzip extends ZlibTransform { constructor(options) { super('gzip', false, false, options); } }
+export class Gunzip extends ZlibTransform { constructor(options) { super('gzip', true, true, options); } }
+export class Deflate extends ZlibTransform { constructor(options) { super('deflate', false, false, options); } }
+export class Inflate extends ZlibTransform { constructor(options) { super('deflate', true, false, options); } }
+export class DeflateRaw extends ZlibTransform { constructor(options) { super('deflate-raw', false, false, options); } }
+export class InflateRaw extends ZlibTransform { constructor(options) { super('deflate-raw', true, false, options); } }
+export function createGzip(options) { return new Gzip(options); }
+export function createGunzip(options) { return new Gunzip(options); }
+export function createDeflate(options) { return new Deflate(options); }
+export function createInflate(options) { return new Inflate(options); }
+export function createDeflateRaw(options) { return new DeflateRaw(options); }
+export function createInflateRaw(options) { return new InflateRaw(options); }
 export function createBrotliCompress() { unsupported('createBrotliCompress'); }
 export function createBrotliDecompress() { unsupported('createBrotliDecompress'); }
 
@@ -19705,16 +20120,10 @@ export const promises = {
 
 export default {
   constants,
-  gzip,
-  gunzip,
-  gzipSync,
-  gunzipSync,
-  createGzip,
-  createGunzip,
-  createDeflate,
-  createInflate,
-  createBrotliCompress,
-  createBrotliDecompress,
+  gzip, gunzip, gzipSync, gunzipSync,
+  Gzip, Gunzip, Deflate, Inflate, DeflateRaw, InflateRaw,
+  createGzip, createGunzip, createDeflate, createInflate, createDeflateRaw, createInflateRaw,
+  createBrotliCompress, createBrotliDecompress,
   promises,
 };
 ")
@@ -19948,13 +20357,398 @@ export default { spawn };
         "chokidar".to_string(),
         compressed_js_literal!(
             r"
-function __pi_chokidar_unsupported(op) {
-    const err = new Error(`${op} is not supported in the PiJS QuickJS sandbox (native filesystem watching is unavailable; use fs.watchFile for stat polling)`);
-    err.code = 'ERR_PI_SHIM_UNSUPPORTED_OPERATION';
-    return err;
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import process from 'node:process';
+const bridge = globalThis.__pi_fs_watch_runtime;
+const completed = Promise.resolve();
+function unsupported(message) {
+    const error = new Error('chokidar.watch: ' + message);
+    error.code = 'ERR_PI_SHIM_UNSUPPORTED_OPERATION';
+    return error;
 }
-export function watch(_paths, _options) {
-    throw __pi_chokidar_unsupported('chokidar.watch');
+function limit(message) {
+    const error = new RangeError('chokidar.watch: ' + message);
+    error.code = 'ERR_FS_WATCHER_LIMIT';
+    return error;
+}
+function slash(value) { return value.replace(/\\/g, '/'); }
+function within(value, parent) { return value === parent || value.startsWith(parent.replace(/\/$/, '') + '/'); }
+function literal(value) {
+    if (typeof value !== 'string' || !value || value.includes('\0')) throw new TypeError('watch paths must be nonempty strings');
+    if (/[*?{}\[\]]/.test(value)) throw unsupported('glob paths are unavailable; watch a directory with an ignored predicate');
+    return slash(value);
+}
+function integer(value, name, minimum) {
+    if (!Number.isInteger(value) || value < minimum || value > 2147483647) throw new RangeError(name + ' is out of range');
+    return value;
+}
+// Compose admitted shallow pollers instead of introducing a second native
+// watcher backend. Short-lived changes between polls can still be coalesced.
+export function watch(paths, options = {}) {
+    if (!options || typeof options !== 'object' || Array.isArray(options)) throw new TypeError('watch options must be an object');
+    const supported = new Set(['persistent', 'ignoreInitial', 'ignored', 'cwd', 'depth', 'awaitWriteFinish', 'atomic',
+        'interval', 'usePolling', 'alwaysStat', 'followSymlinks', 'ignorePermissionErrors']);
+    for (const key of Object.keys(options)) if (!supported.has(key)) throw unsupported('option ' + key + ' is unavailable');
+    for (const key of ['persistent', 'ignoreInitial', 'usePolling', 'alwaysStat', 'followSymlinks', 'ignorePermissionErrors']) {
+        if (options[key] !== undefined && typeof options[key] !== 'boolean') throw new TypeError(key + ' must be a boolean');
+    }
+    if (options.followSymlinks === false) throw unsupported('followSymlinks: false is unavailable');
+    if (options.ignorePermissionErrors === true) throw unsupported('permission errors cannot be suppressed');
+    const persistent = options.persistent !== false;
+    const ignoreInitial = options.ignoreInitial === true;
+    const interval = integer(options.interval ?? 100, 'interval', 50);
+    const depth = options.depth === undefined || options.depth === Infinity ? Infinity : integer(options.depth, 'depth', 0);
+    const atomic = options.atomic === undefined || options.atomic === true ? 100
+        : options.atomic === false ? 0 : integer(options.atomic, 'atomic', 0);
+    const awf = options.awaitWriteFinish;
+    if (awf !== undefined && typeof awf !== 'boolean' && (!awf || typeof awf !== 'object' || Array.isArray(awf))) {
+        throw new TypeError('awaitWriteFinish must be a boolean or options object');
+    }
+    if (awf && typeof awf === 'object') {
+        for (const key of Object.keys(awf)) if (!['stabilityThreshold', 'pollInterval'].includes(key)) throw unsupported('awaitWriteFinish.' + key + ' is unavailable');
+    }
+    const stability = awf ? integer(awf.stabilityThreshold ?? 2000, 'stabilityThreshold', 0) : 0;
+    const settleInterval = Math.min(interval, awf ? integer(awf.pollInterval ?? 100, 'pollInterval', 1) : interval, atomic || interval);
+    const processCwd = slash(process.cwd());
+    const hasCwd = options.cwd !== undefined;
+    const absolute = value => path.isAbsolute(value) || /^[A-Za-z]:\//.test(value);
+    const baseInput = !hasCwd ? processCwd
+        : ((value) => absolute(value) ? value : processCwd + '/' + value)(literal(options.cwd));
+    const base = slash(path.resolve(baseInput));
+    function inputPath(value) {
+        const text = literal(value);
+        // Preserve authored traversal for the existing protected-storage checks.
+        const input = absolute(text) ? text : baseInput.replace(/\/$/, '') + '/' + text;
+        return { input, key: slash(path.resolve(input)), relative: !absolute(text) };
+    }
+    const ignored = (Array.isArray(options.ignored) ? options.ignored : options.ignored === undefined ? [] : [options.ignored]).map(matcher => {
+        if (typeof matcher === 'function') return matcher;
+        if (matcher instanceof RegExp) {
+            const own = new RegExp(matcher.source, matcher.flags);
+            return value => { own.lastIndex = 0; return own.test(value); };
+        }
+        if (typeof matcher === 'string') {
+            const key = inputPath(matcher).key;
+            return value => within(value, key);
+        }
+        throw new TypeError('ignored must contain functions, regular expressions, or literal paths');
+    });
+    if (ignored.length > 64) throw limit('ignored matcher limit is 64');
+    const owner = bridge.owner(), generation = bridge.generation();
+    const roots = new Map(), observers = new Map(), excluded = new Set(), writes = new Map(), removals = new Map();
+    let known = new Map(), listeners = [], closed = false, queued = false, initial = true, timer = null;
+    let handle;
+    function requireOwner() {
+        if (bridge.owner() !== owner) {
+            const error = new Error('host read denied: chokidar watcher belongs to another extension');
+            error.code = 'EACCES'; throw error;
+        }
+    }
+    function discard() {
+        roots.clear(); observers.clear(); excluded.clear(); writes.clear(); removals.clear(); known.clear(); listeners = [];
+        timer = null;
+    }
+    function live() {
+        if (!closed && generation !== bridge.generation()) { closed = true; discard(); }
+        return !closed;
+    }
+    function requireOpen() {
+        requireOwner();
+        if (!live()) { const error = new Error('chokidar watcher is closed'); error.code = 'ERR_FS_WATCHER_CLOSED'; throw error; }
+    }
+    function releaseRoot(root) {
+        if (!root.handle) return;
+        root.handle.off('error', root.error).off('close', root.close);
+        // watchFile shares its handle with other callers belonging to this
+        // owner. Only this adapter's change listener may be removed.
+        fs.unwatchFile(root.input, root.change);
+        root.handle = null;
+    }
+    function releaseObserver(observer) {
+        observer.retired = true;
+        observer.handle.close();
+    }
+    function stop() {
+        if (!live()) return;
+        closed = true;
+        if (timer !== null) bridge.clear(timer);
+        // A listener exception on a shared StatWatcher must not strand this
+        // adapter's remaining, independently owned directory pollers.
+        for (const root of roots.values()) { try { releaseRoot(root); } catch (_) {} }
+        for (const observer of observers.values()) { try { releaseObserver(observer); } catch (_) {} }
+        discard();
+    }
+    function emit(event, ...args) {
+        if (!live()) return;
+        const selected = listeners.filter(item => item.event === event);
+        if (event === 'error' && selected.length === 0) throw args[0];
+        for (const item of selected) {
+            if (!live()) return;
+            if (!listeners.includes(item)) continue;
+            if (item.once) listeners.splice(listeners.indexOf(item), 1);
+            bridge.apply(item.callback, handle, args);
+        }
+    }
+    function fail(error) {
+        if (!live()) return;
+        try { emit('error', error); } finally { stop(); }
+    }
+    function pollerFailure(error) {
+        // Shared StatWatchers must finish notifying sibling adapters even if
+        // this adapter's error listener throws. Report that exception through
+        // the captured owner-bound callback queue after cleanup completes.
+        try { fail(error); }
+        catch (failure) { bridge.enqueue(() => { throw failure; }, []); }
+    }
+    function display(entry) {
+        return hasCwd ? slash(path.relative(base, entry.key)) || '.'
+            : entry.relative ? slash(path.relative(processCwd, entry.key)) || '.' : entry.key;
+    }
+    function notify(event, entry) {
+        if (!live() || suppressed(entry.key)) return;
+        const args = event === 'unlink' || event === 'unlinkDir' ? [display(entry)] : [display(entry), entry.stat];
+        emit(event, ...args);
+        if (live() && !suppressed(entry.key)) emit('all', event, ...args);
+    }
+    function suppressed(key) {
+        for (const value of excluded) {
+            if (within(key, value) && !Array.from(roots.keys()).some(root => within(root, value) && within(key, root))) return true;
+        }
+        return false;
+    }
+    function ignoredPath(key, stat) {
+        if (suppressed(key)) return true;
+        if (atomic && /(?:^|\/)\..*\.(?:sw[px]|subl.*\.tmp)$|~$/.test(key)) return true;
+        for (const matcher of ignored) {
+            if (bridge.apply(matcher, undefined, stat === undefined ? [key] : [key, stat])) return true;
+            if (!live()) return true;
+        }
+        return suppressed(key);
+    }
+    function readStat(input, link = false) {
+        try { return link ? fs.lstatSync(input) : fs.statSync(input); }
+        catch (error) { if (error && error.code === 'ENOENT') return null; throw error; }
+    }
+    function signature(stat) {
+        return [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeMs, stat.ctimeMs, stat.birthtimeMs].join(':');
+    }
+    function enqueueScan() {
+        if (!live() || queued) return;
+        queued = true;
+        bridge.enqueue(() => {
+            queued = false;
+            if (!live()) return;
+            try { reconcile(); } catch (error) { fail(error); }
+        }, []);
+    }
+    function observe(entry, wanted) {
+        wanted.add(entry.key);
+        if (observers.has(entry.key) || !live()) return;
+        const observer = { retired: false, handle: null };
+        observer.handle = fs.watch(entry.input, { persistent, interval }, (event, name) => {
+            if (!live()) return;
+            try {
+                emit('raw', event, name, { watchedPath: display(entry) });
+                enqueueScan();
+            } catch (error) { fail(error); }
+        });
+        observers.set(entry.key, observer);
+        observer.handle.on('error', fail).on('close', () => {
+            if (!observer.retired && live()) { observers.delete(entry.key); enqueueScan(); }
+        });
+    }
+    function ensureRoot(root) {
+        if (root.handle || !live()) return;
+        // Missing paths are admitted by watchFile, then discovered on creation.
+        root.change = () => enqueueScan();
+        root.error = error => pollerFailure(error);
+        root.close = () => { if (live()) pollerFailure(new Error('chokidar root poller was closed')); };
+        root.handle = fs.watchFile(root.input, { persistent, interval }, root.change);
+        root.handle.on('error', root.error).on('close', root.close);
+    }
+    function scan(root, next, wanted) {
+        const stack = [{ key: root.key, input: root.input, level: 0, ancestors: [] }];
+        while (stack.length && live()) {
+            const item = stack.pop();
+            if (ignoredPath(item.key)) continue;
+            let stat = readStat(item.input, true);
+            if (!stat) continue;
+            const link = stat.isSymbolicLink();
+            if (link) { stat = readStat(item.input); if (!stat) continue; }
+            if (ignoredPath(item.key, stat) || !live()) continue;
+            const entry = { key: item.key, input: item.input, relative: root.relative,
+                stat, dir: stat.isDirectory(), signature: signature(stat), size: stat.size };
+            if (!next.has(entry.key) && next.size >= 4096) throw limit('tracked entry limit is 4096');
+            next.set(entry.key, entry);
+            if (entry.dir && item.level <= depth) {
+                const canonical = slash(fs.realpathSync(entry.input));
+                if (item.ancestors.includes(canonical)) continue;
+                if (item.ancestors.length >= 128) throw limit('directory ancestry limit is 128');
+                // Subscribe before enumerating so writes racing this scan are
+                // still compared against the underlying poller's snapshot.
+                observe(entry, wanted);
+                const names = fs.__pi_read_watch_directory(entry.input);
+                const ancestors = [...item.ancestors, canonical];
+                for (let index = names.length - 1; index >= 0; index--) {
+                    const name = names[index];
+                    stack.push({ key: entry.key.replace(/\/$/, '') + '/' + name,
+                        input: entry.input.replace(/\/$/, '') + '/' + name, level: item.level + 1, ancestors });
+                }
+            } else if (!entry.dir && (entry.key === root.key || link)) observe(entry, wanted);
+        }
+    }
+    function scheduleWrite(event, entry) {
+        if (!awf || initial) { notify(event, entry); return; }
+        const before = writes.get(entry.key), now = bridge.now();
+        writes.set(entry.key, { event: before?.event === 'add' ? 'add' : event, entry,
+            since: before && before.entry.size === entry.size ? before.since : now });
+    }
+    function reconcile() {
+        if (!live()) return;
+        const next = new Map(), wanted = new Set();
+        for (const root of Array.from(roots.values())) {
+            if (ignoredPath(root.key) || !live()) continue;
+            ensureRoot(root);
+            scan(root, next, wanted);
+            if (!live()) return;
+        }
+        for (const [key, observer] of observers) {
+            if (!wanted.has(key)) { observers.delete(key); releaseObserver(observer); }
+        }
+        const previous = known;
+        known = next;
+        // Children disappear before parents. Never turn a failed scan into an
+        // empty tree: scan errors above close all owned resources instead.
+        for (const entry of Array.from(previous.values()).reverse()) {
+            const after = next.get(entry.key);
+            if (after && after.dir === entry.dir) continue;
+            const pending = writes.get(entry.key);
+            writes.delete(entry.key);
+            if (pending?.event === 'add') continue;
+            if (!entry.dir && atomic && !after) {
+                if (!removals.has(entry.key) && removals.size >= 4096) throw limit('pending removal limit is 4096');
+                removals.set(entry.key, { entry, until: bridge.now() + atomic });
+            } else notify(entry.dir ? 'unlinkDir' : 'unlink', entry);
+        }
+        for (const entry of next.values()) {
+            if (!live()) return;
+            const before = previous.get(entry.key), removed = removals.get(entry.key);
+            if (!before || before.dir !== entry.dir) {
+                removals.delete(entry.key);
+                if (!(initial && ignoreInitial)) {
+                    if (entry.dir) {
+                        if (removed) notify('unlink', removed.entry);
+                        notify('addDir', entry);
+                    } else scheduleWrite(removed ? 'change' : 'add', entry);
+                }
+            } else if (!entry.dir && before.signature !== entry.signature) scheduleWrite('change', entry);
+        }
+        if (initial && live()) { initial = false; emit('ready'); }
+        if (live() && roots.size && timer === null) {
+            // Keep each adapter's persistence independent of shared StatWatchers.
+            timer = bridge.interval(() => {
+                if (!live()) return;
+                try { settle(); } catch (error) { fail(error); }
+            }, settleInterval);
+            bridge.reference(timer, persistent);
+        }
+    }
+    function settle() {
+        const now = bridge.now();
+        for (const [key, pending] of removals) {
+            if (!live()) return;
+            if (now >= pending.until) { removals.delete(key); notify('unlink', pending.entry); }
+        }
+        for (const [key, pending] of writes) {
+            if (!live()) return;
+            const stat = readStat(pending.entry.input);
+            if (!stat || stat.isDirectory()) { enqueueScan(); continue; }
+            if (stat.size !== pending.entry.size) {
+                pending.entry = { ...pending.entry, stat, size: stat.size, signature: signature(stat) };
+                pending.since = now;
+            }
+            if (now - pending.since >= stability) {
+                writes.delete(key);
+                // Advance the stored fingerprint before a later directory
+                // poll observes the same write, avoiding a duplicate change.
+                const entry = { ...pending.entry, stat, signature: signature(stat) };
+                if (known.has(key)) known.set(key, entry);
+                notify(pending.event, entry);
+            }
+        }
+    }
+    function pathList(values) {
+        const list = Array.isArray(values) ? values : [values];
+        if (list.length > 64) throw limit('root path limit is 64');
+        return list.map(inputPath);
+    }
+    function add(values) {
+        requireOpen();
+        const list = pathList(values);
+        if (new Set([...roots.keys(), ...list.map(item => item.key)]).size > 64) throw limit('root path limit is 64');
+        for (const item of list) {
+            for (const value of excluded) if (within(value, item.key)) excluded.delete(value);
+            if (!roots.has(item.key)) roots.set(item.key, item);
+        }
+        enqueueScan();
+        return handle;
+    }
+    function unwatch(values) {
+        requireOpen();
+        const list = pathList(values);
+        if (new Set([...excluded, ...list.map(item => item.key)]).size > 128) throw limit('unwatched path limit is 128');
+        try {
+            for (const item of list) {
+                excluded.add(item.key);
+                for (const [key, root] of roots) if (within(key, item.key)) { roots.delete(key); releaseRoot(root); }
+                for (const [key, observer] of observers) if (within(key, item.key)) { observers.delete(key); releaseObserver(observer); }
+                for (const key of known.keys()) if (within(key, item.key)) { known.delete(key); writes.delete(key); removals.delete(key); }
+                for (const key of removals.keys()) if (within(key, item.key)) removals.delete(key);
+            }
+        } catch (error) { fail(error); return handle; }
+        if (!roots.size && timer !== null) { bridge.clear(timer); timer = null; }
+        enqueueScan();
+        return handle;
+    }
+    function on(event, callback, once = false) {
+        requireOpen();
+        if (typeof event !== 'string' || typeof callback !== 'function') throw new TypeError('watcher listener requires an event name and function');
+        if (listeners.length >= 64) throw limit('listener limit is 64');
+        listeners.push({ event, callback, once });
+        return handle;
+    }
+    function off(event, callback) {
+        requireOwner(); live();
+        for (let index = listeners.length - 1; index >= 0; index--) {
+            if (listeners[index].event === event && listeners[index].callback === callback) { listeners.splice(index, 1); break; }
+        }
+        return handle;
+    }
+    handle = bridge.freeze({ __proto__: null,
+        add, unwatch,
+        on(event, callback) { return on(event, callback); },
+        addListener(event, callback) { return on(event, callback); },
+        once(event, callback) { return on(event, callback, true); },
+        off, removeListener: off,
+        removeAllListeners(event) { requireOwner(); live(); listeners = event === undefined ? [] : listeners.filter(item => item.event !== event); return handle; },
+        close() { requireOwner(); stop(); return completed; },
+        get closed() { requireOwner(); return !live(); },
+        getWatched() {
+            requireOwner();
+            const result = Object.create(null);
+            if (!live()) return result;
+            for (const entry of known.values()) {
+                const directory = slash(path.dirname(entry.key));
+                const key = !hasCwd ? directory : slash(path.relative(base, directory)) || '.';
+                (result[key] ??= []).push(path.basename(entry.key));
+                if (entry.dir) result[!hasCwd ? entry.key : slash(path.relative(base, entry.key)) || '.'] ??= [];
+            }
+            for (const names of Object.values(result)) names.sort();
+            return result;
+        },
+    });
+    return add(paths);
 }
 export default { watch };
 "
@@ -21817,6 +22611,7 @@ pub struct PiJsRuntime<C: SchedulerClock = WallClock> {
     /// leave this unset so low-level bridge tests can model multiple identities.
     owner_extension_id: Option<Arc<str>>,
     sqlite_state: Rc<RefCell<sqlite::SqliteRuntime>>,
+    compression_state: Rc<RefCell<compression::CompressionRuntime>>,
     process_sessions: process_session::ProcessSessions,
 }
 
@@ -22168,6 +22963,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
             runtime_id,
             owner_extension_id,
             sqlite_state: Rc::new(RefCell::new(sqlite::SqliteRuntime::default())),
+            compression_state: Rc::new(RefCell::new(compression::CompressionRuntime::default())),
             process_sessions,
         };
 
@@ -22242,6 +23038,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
     /// their workers only until cancellation actually finishes.
     pub(crate) fn cancel_native_resources_for_quarantine(&self) {
         self.process_sessions.close_all();
+        self.compression_state.borrow_mut().retire();
         self.sqlite_state.borrow_mut().retire();
         let streams = std::mem::take(&mut *self.deferred_hostcalls.borrow_mut());
         drop(streams);
@@ -22257,6 +23054,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
     /// after a clean scrub.
     pub async fn scrub_for_cold_drop(&self) -> Result<PiJsRealmScrubReport> {
         self.process_sessions.close_all();
+        self.compression_state.borrow_mut().retire();
         self.sqlite_state
             .borrow_mut()
             .reset()
@@ -22498,6 +23296,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
     #[cfg(test)]
     fn reset_host_bookkeeping_before_drop(&self) {
         self.process_sessions.close_all();
+        self.compression_state.borrow_mut().retire();
         self.sqlite_state
             .borrow_mut()
             .reset()
@@ -23601,6 +24400,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
 
                 storage::install(&ctx, &module_state, &process_cwd)?;
                 intl::install(&ctx)?;
+                compression::install(&ctx, Rc::clone(&self.compression_state))?;
                 sqlite::install(
                     &ctx,
                     Rc::clone(&self.sqlite_state),
@@ -31210,6 +32010,8 @@ Object.defineProperty(globalThis, '__pi_fs_watch_runtime', {
             clearForReset: __pi_timer_runtime.clearForReset,
             reference: __pi_timer_runtime.reference,
             owner: () => __pi_get_current_extension_id() || '',
+            generation: () => callbackEpoch,
+            now: __pi_now_ms_native,
             apply: __pi_reflect_apply_primordial,
             freeze: Object.freeze,
             Date,
@@ -32922,6 +33724,162 @@ if (typeof globalThis.fetch !== 'function') {
     globalThis.__pi_fetch_for_node_http = (input, init) => __pi_fetch(input, init, true);
 }
 
+
+// Stateful native codecs feed one bounded output frame at a time. A pending
+// input write retains its acknowledgement while the readable side is full;
+// compression therefore follows consumer demand instead of buffering a body.
+(() => {
+    const Readable = globalThis.ReadableStream;
+    const Writable = globalThis.WritableStream;
+    const create = globalThis.__pi_compression_create_native;
+    const frames = 65536;
+    const maxInput = 16 * 1024 * 1024;
+    const empty = new Uint8Array(0);
+    const schedule = fn => Promise.resolve().then(fn);
+    const defer = () => {
+        let resolve;
+        const promise = new Promise(yes => { resolve = yes; });
+        return { promise, resolve };
+    };
+
+    function bytes(value) {
+        if (value instanceof ArrayBuffer) return new Uint8Array(value);
+        if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        throw new TypeError('CompressionStream chunks must be ArrayBuffer or ArrayBufferView values');
+    }
+
+    function createPair(format, decode) {
+        format = String(format);
+        if (format !== 'gzip' && format !== 'deflate' && format !== 'deflate-raw') {
+            throw new TypeError('Unsupported compression format: ' + format);
+        }
+        const codec = create(format, decode, false, -1, frames);
+        let readableController, writableController;
+        let current = null, pull = null, queued = false, stopped = false, failure;
+        let inputBytes = 0;
+
+        const wake = () => {
+            const waiting = pull;
+            pull = null;
+            if (waiting) waiting.resolve();
+        };
+        const onAbort = () => { if (writableController.signal.aborted) fail(writableController.signal.reason); };
+        const release = () => {
+            writableController?.signal.removeEventListener('abort', onAbort);
+            codec.close();
+        };
+        const fail = error => {
+            if (stopped) return;
+            stopped = true;
+            failure = error;
+            const work = current;
+            current = null;
+            try { release(); } catch (_) {}
+            try { readableController?.error(error); } catch (_) {}
+            try { writableController?.error(error); } catch (_) {}
+            if (work) work.reject(error);
+            wake();
+        };
+        const pump = () => {
+            if (queued || stopped || !current) return;
+            if (!pull && readableController.desiredSize <= 0) return;
+            queued = true;
+            schedule(() => {
+                queued = false;
+                const work = current;
+                if (stopped || !work) return;
+                try {
+                    const end = Math.min(work.bytes.byteLength, work.offset + frames);
+                    const result = codec.step(work.bytes.subarray(work.offset, end),
+                        work.finish && end === work.bytes.byteLength ? 4 : 0);
+                    work.offset += result.consumed;
+                    if (result.output.byteLength) {
+                        readableController.enqueue(result.output);
+                        wake();
+                    }
+                    if (stopped || current !== work) return;
+                    if (work.offset === work.bytes.byteLength && !result.pending) {
+                        if (work.finish) {
+                            release();
+                            readableController.close();
+                            stopped = true;
+                            wake();
+                        }
+                        current = null;
+                        work.resolve();
+                    }
+                    pump();
+                } catch (error) { fail(error); }
+            });
+        };
+        const write = (value, finish = false) => {
+            if (stopped) return Promise.reject(failure);
+            let input;
+            try {
+                input = finish ? empty : bytes(value);
+                if (input.byteLength > maxInput - inputBytes) {
+                    const error = new RangeError('Compression input exceeds the 16 MiB stream limit');
+                    error.code = 'ERR_PI_COMPRESSION_LIMIT';
+                    throw error;
+                }
+                inputBytes += input.byteLength;
+                // Own this one admitted chunk across asynchronous demand.
+                // No chunk from a later write is copied before its turn.
+                input = finish ? input : new Uint8Array(input);
+            } catch (error) { fail(error); return Promise.reject(error); }
+            return new Promise((resolve, reject) => {
+                current = { bytes: input, offset: 0, finish, resolve, reject };
+                pump();
+            });
+        };
+
+        try {
+            const readable = new Readable({
+                start(controller) { readableController = controller; },
+                pull() {
+                    if (stopped) return;
+                    if (!pull) pull = defer();
+                    const waiting = pull.promise;
+                    pump();
+                    return waiting;
+                },
+                cancel(reason) { fail(reason); },
+            }, { highWaterMark: frames, size: value => value.byteLength });
+            const writable = new Writable({
+                start(controller) {
+                    writableController = controller;
+                    // Abort signals an active write before sink.abort runs.
+                    // Releasing that write here avoids a backpressure deadlock.
+                    controller.signal.addEventListener('abort', onAbort);
+                },
+                write(value) { return write(value); },
+                close() { return write(empty, true); },
+                abort(reason) { fail(reason); },
+            });
+            return { readable, writable };
+        } catch (error) {
+            fail(error);
+            throw error;
+        }
+    }
+
+    const compressed = new WeakMap(), decompressed = new WeakMap();
+    if (typeof globalThis.CompressionStream !== 'function') {
+        globalThis.CompressionStream = class CompressionStream {
+            constructor(format) { compressed.set(this, createPair(format, false)); }
+            get readable() { return compressed.get(this).readable; }
+            get writable() { return compressed.get(this).writable; }
+        };
+    }
+    if (typeof globalThis.DecompressionStream !== 'function') {
+        globalThis.DecompressionStream = class DecompressionStream {
+            constructor(format) { decompressed.set(this, createPair(format, true)); }
+            get readable() { return decompressed.get(this).readable; }
+            get writable() { return decompressed.get(this).writable; }
+        };
+    }
+})();
+
 // Tool invocation lifetime is separate from extension ownership. In particular,
 // a timer or persistent subprocess owned by the same extension is not implicitly
 // cancelled with a tool. Consumers use the supplied signal to stop their work.
@@ -33291,10 +34249,13 @@ mod tests {
         // ReadableStream.from (7cf056f7f), queued-read preservation in async
         // iteration (95d73c0bc), and TextEncoder.encodeInto scalar-boundary
         // UTF-8 encoding (f774e7185), adding 4,300 reviewed bytes.
+        // Native incremental gzip/deflate/raw compression adds 6,793 bytes.
+        // Readable demand bounds each output frame; cancellation releases the
+        // active native codec and any backpressured write acknowledgement.
         (
             BRIDGE_RECEIPT,
-            328_507,
-            "74c56a4d1e492333c423dbee90dea248451bc1224c234aab75160e8ccd87a400",
+            335_382,
+            "52b538dd6a64ce207435f116bcc96e01428a11d36a41b8298208b8ee5afc4385",
         ),
         // Demand-driven file reads add byte ranges and owned descriptor cleanup.
         // Incremental write acknowledgements, descriptor ownership and amortized
@@ -33302,20 +34263,35 @@ mod tests {
         // The existing bounded whole-file host snapshot is unchanged.
         // Safe optional-chaining capture of globalThis.__pi_fs_watch_runtime?.enqueue
         // at node:fs import time adds 119 bytes (ca7c4bc25).
+        // Removing createWriteStream no-op cork/uncork overrides in favor of
+        // real Writable corking removes 62 bytes (4091581a1).
         (
             "node:fs",
-            111_323,
-            "15b85f03c8d46df0ada3f1e34e8be78b1eb40347bbf47b84215f49a24dff887b",
+            112_139,
+            "14e74db09343bd6095c9e11897db7a58983b1358482dfb7003dbe9b03c935d58",
+        ),
+        // Recursive chokidar adapters reuse the admitted polling lifecycle.
+        // The bridge adds a read-only reset generation and scheduler clock;
+        // node:fs exposes its existing bounded, fail-closed directory scan.
+        (
+            "chokidar",
+            20_454,
+            "89bc622d30a70cd0a29a97e09311063b526698870551553833094ad2bddfa9cf",
         ),
         (
             "@mariozechner/pi-ai",
             26_951,
             "85428dcd645a499d5629be188e51d65334e07febfd50e004834088dbb701a21c",
         ),
+        // Child outputs reuse Readable demand, independent native allowances,
+        // and exit-triggered stdio drainage; legacy backlog is explicitly bounded.
+        // Added fixtures target delayed readers, pipe/iterator pressure, decoder
+        // cancellation, and terminal ownership. Exact-source Node diagnostics
+        // are supplemental and do not constitute DSR or QuickJS execution.
         (
             "node:child_process",
-            39_043,
-            "c496331afa268ea323d999aae67693ce6900c3975d89cffb1557de1f8e77ee06",
+            42_679,
+            "5ec8c53509cc6c2ded37372af9de4ecf8f163d9a3262f6c885727c4806544e70",
         ),
         // Sized reads preserve frame boundaries and demand across adapters;
         // iterators retain terminal-error ownership through asynchronous cleanup.
@@ -33323,10 +34299,27 @@ mod tests {
         // Pipe fanout waits for every sink and retains asynchronous teardown errors.
         // Web writable bridges await write callbacks and own abort cleanup.
         // Pipeline abortion waits for teardown; finished owns only its observer.
+        // Idle Web adapters observe producer errors and release their locks.
+        // Vectored _writev delivery and nested Writable/Duplex corking add
+        // 1_627 reviewed bytes (4091581a1).
+        // Shared write admission normalizes encoded bytes before scalar or
+        // vector dispatch and preserves rejected-final-chunk callback ownership.
+        // Embedded regressions cover binary file pipelines and invalid input.
+        // Direct Web ReadableStream/WritableStream/TransformStream pipeline
+        // stages, object-mode value preservation, null refusal, and owned
+        // cancellation teardown add 3_119 reviewed bytes (53d08a36e).
         (
             "node:stream",
-            66_733,
-            "9957b823290a5d7e03aefc52d9d7dade1dfbcd6e3a405472cdc9f68f98d4d3a9",
+            73_989,
+            "b32d08e6442ac6c7b2cb005f3d659121d77e876a78fc960ee434865b973a9a86",
+        ),
+        // First receipt for node:zlib: its 3,065-byte whole-buffer subset
+        // grows to 10,729 bytes with native incremental Transform factories,
+        // ordered flush commands, per-frame backpressure, and owned teardown.
+        (
+            "node:zlib",
+            10_729,
+            "7bcbb6042260ce33b7be96e3fd4dc8c4a752898c4af9fda74483d29d73442ff9",
         ),
         // Re-pinned with native tool factory execution + bash spawnHook support.
         (
@@ -41894,6 +42887,467 @@ return checks;
         });
     }
 
+    #[allow(clippy::future_not_send)]
+    async fn advance_clock_and_drain(
+        runtime: &PiJsRuntime<Arc<DeterministicClock>>,
+        clock: &DeterministicClock,
+        ms: u64,
+    ) {
+        clock.advance(ms);
+        let mut ticks = 0usize;
+        while runtime.tick().await.expect("drain due timer").ran_macrotask {
+            ticks += 1;
+            assert!(ticks < 64, "bounded due-timer drain");
+        }
+    }
+
+    #[test]
+    fn pijs_chokidar_tracks_recursive_stable_host_writes() {
+        futures::executor::block_on(async {
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let workspace = temp_dir.path().join("workspace");
+            let nested = workspace.join("src");
+            let ignored = workspace.join("node_modules");
+            std::fs::create_dir_all(&nested).expect("nested directory");
+            std::fs::create_dir(&ignored).expect("ignored directory");
+            let existing = nested.join("existing.ts");
+            let existing_path = existing.to_string_lossy().replace('\\', "/");
+            std::fs::write(&existing, "old").expect("initial source");
+            std::fs::write(ignored.join("hidden.ts"), "ignored").expect("ignored source");
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy(
+                Arc::clone(&clock),
+                PiJsRuntimeConfig {
+                    cwd: workspace.display().to_string(),
+                    ..PiJsRuntimeConfig::default()
+                },
+                None,
+            )
+            .await
+            .expect("create runtime");
+            runtime
+                .eval(&format!(
+                    r"
+                    globalThis.commentWatch = {{ events: [], contents: [], ready: 0, errors: [] }};
+                    Promise.all([import('chokidar'), import('node:fs')]).then(([chokidar, fs]) => {{
+                        globalThis.commentWatcher = chokidar.watch({workspace:?}, {{
+                            ignored: [/\.git/, /node_modules/, /dist/, /build/, /\.pi/],
+                            ignoreInitial: true, persistent: true, interval: 50,
+                            awaitWriteFinish: {{ stabilityThreshold: 500, pollInterval: 50 }},
+                        }})
+                        .on('all', (event, path) => commentWatch.events.push([event, path]))
+                        .on('change', path => commentWatch.contents.push(fs.readFileSync(path, 'utf8')))
+                        .on('ready', () => commentWatch.ready++)
+                        .on('error', error => commentWatch.errors.push(error.code || error.message));
+                    }});
+                    "
+                ))
+                .await
+                .expect("start recursive comment watcher");
+            let initial = get_global_json(&runtime, "commentWatch").await;
+            assert_eq!(initial["ready"], json!(1));
+            assert_eq!(initial["events"], json!([]));
+
+            std::fs::write(&existing, "// AI! first chunk").expect("start chunked edit");
+            advance_clock_and_drain(&runtime, &clock, 50).await;
+            std::fs::write(&existing, "// AI! finished growing source")
+                .expect("finish growing edit");
+            advance_clock_and_drain(&runtime, &clock, 50).await;
+            for _ in 0..9 {
+                advance_clock_and_drain(&runtime, &clock, 50).await;
+            }
+            assert_eq!(
+                get_global_json(&runtime, "commentWatch").await["events"],
+                json!([])
+            );
+            advance_clock_and_drain(&runtime, &clock, 50).await;
+            let stable = get_global_json(&runtime, "commentWatch").await;
+            assert_eq!(stable["events"], json!([["change", existing_path]]));
+            assert_eq!(
+                stable["contents"],
+                json!(["// AI! finished growing source"])
+            );
+
+            let added_dir = workspace.join("new");
+            let added_file = added_dir.join("added.ts");
+            let added_dir_path = added_dir.to_string_lossy().replace('\\', "/");
+            let added_file_path = added_file.to_string_lossy().replace('\\', "/");
+            std::fs::create_dir(&added_dir).expect("new nested directory");
+            std::fs::write(&added_file, "// AI! new file").expect("new nested source");
+            std::fs::write(ignored.join("hidden.ts"), "changed ignored source")
+                .expect("change ignored source");
+            for _ in 0..11 {
+                advance_clock_and_drain(&runtime, &clock, 50).await;
+            }
+            let added = get_global_json(&runtime, "commentWatch").await;
+            assert_eq!(
+                added["events"],
+                json!([
+                    ["change", existing_path],
+                    ["addDir", added_dir_path],
+                    ["add", added_file_path],
+                ])
+            );
+            assert_eq!(added["errors"], json!([]));
+            std::fs::rename(&existing, temp_dir.path().join("moved.ts"))
+                .expect("remove source from watched tree");
+            for _ in 0..3 {
+                advance_clock_and_drain(&runtime, &clock, 50).await;
+            }
+            assert_eq!(
+                get_global_json(&runtime, "commentWatch").await["events"][3],
+                json!(["unlink", existing_path])
+            );
+
+            runtime
+                .eval("commentWatcher.close(); commentWatcher.close();")
+                .await
+                .expect("close recursive watcher");
+            std::fs::write(&added_file, "after close").expect("write after close");
+            advance_clock_and_drain(&runtime, &clock, 500).await;
+            assert_eq!(
+                get_global_json(&runtime, "commentWatch").await["events"]
+                    .as_array()
+                    .expect("watcher events")
+                    .len(),
+                4
+            );
+            let counts = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(counts["vfsWatchers"], json!(0));
+            assert_eq!(counts["timerHandles"], json!(0));
+        });
+    }
+
+    #[test]
+    fn pijs_chokidar_overlap_preserves_independent_stat_subscriptions() {
+        futures::executor::block_on(async {
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let watched = temp_dir.path().join("watched");
+            std::fs::create_dir(&watched).expect("watched directory");
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy(
+                Arc::clone(&clock),
+                PiJsRuntimeConfig {
+                    cwd: temp_dir.path().display().to_string(),
+                    ..PiJsRuntimeConfig::default()
+                },
+                None,
+            )
+            .await
+            .expect("create runtime");
+            runtime
+                .eval(&format!(
+                    r"
+                    globalThis.overlapWatch = {{ first: [], second: [], direct: 0, errors: [] }};
+                    Promise.all([import('chokidar'), import('node:fs')]).then(([chokidar, fs]) => {{
+                        globalThis.overlapFs = fs;
+                        globalThis.independentChange = () => overlapWatch.direct++;
+                        fs.watchFile({watched:?}, {{ interval: 50 }}, independentChange);
+                        const options = {{ interval: 50, ignoreInitial: true, atomic: false }};
+                        globalThis.firstOverlap = chokidar.watch({watched:?}, options)
+                            .on('all', (event, path) => overlapWatch.first.push([event, path]))
+                            .on('error', error => overlapWatch.errors.push(error.message));
+                        globalThis.secondOverlap = chokidar.watch({watched:?}, options)
+                            .on('all', (event, path) => overlapWatch.second.push([event, path]))
+                            .on('error', error => overlapWatch.errors.push(error.message));
+                    }});
+                    "
+                ))
+                .await
+                .expect("start overlapping watchers");
+            let before = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(before["vfsWatchers"], json!(3));
+            runtime
+                .eval(&format!(
+                    "firstOverlap.unwatch({watched:?}); firstOverlap.close();"
+                ))
+                .await
+                .expect("unwatch and close only first adapter");
+            let result_file = watched.join("result.json");
+            let result_path = result_file.to_string_lossy().replace('\\', "/");
+            std::fs::write(&result_file, "{}").expect("publish result");
+            advance_clock_and_drain(&runtime, &clock, 50).await;
+            let result = get_global_json(&runtime, "overlapWatch").await;
+            assert_eq!(result["first"], json!([]));
+            assert_eq!(result["second"], json!([["add", result_path]]));
+            assert!(result["direct"].as_u64().expect("direct callbacks") > 0);
+            assert_eq!(result["errors"], json!([]));
+            runtime
+                .eval("secondOverlap.close();")
+                .await
+                .expect("close second adapter");
+            let remaining = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(remaining["vfsWatchers"], json!(1));
+            assert_eq!(remaining["timerHandles"], json!(1));
+            runtime
+                .eval(&format!(
+                    "overlapFs.unwatchFile({watched:?}, independentChange);"
+                ))
+                .await
+                .expect("remove independent subscription");
+            let closed = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(closed["vfsWatchers"], json!(0));
+            assert_eq!(closed["timerHandles"], json!(0));
+        });
+    }
+
+    #[test]
+    fn pijs_chokidar_callbacks_and_partial_scan_failures_release_resources() {
+        futures::executor::block_on(async {
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let watched = temp_dir.path().join("watched");
+            std::fs::create_dir_all(watched.join("nested")).expect("nested directory");
+            std::fs::write(watched.join("nested/source.ts"), "initial").expect("initial source");
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy(
+                DeterministicClock::new(0),
+                PiJsRuntimeConfig {
+                    cwd: temp_dir.path().display().to_string(),
+                    ..PiJsRuntimeConfig::default()
+                },
+                None,
+            )
+            .await
+            .expect("create runtime");
+            runtime
+                .eval(&format!(
+                    r"
+                    globalThis.failedWatch = {{ errors: [], closed: [] }};
+                    Promise.all([import('chokidar'), import('node:fs')]).then(([chokidar, fs]) => {{
+                        const ready = chokidar.watch({watched:?}).on('ready', () => {{ throw new Error('ready failure'); }})
+                            .on('error', error => failedWatch.errors.push(error.message));
+                        const added = chokidar.watch({watched:?}).on('add', () => {{ throw new Error('add failure'); }})
+                            .on('error', error => failedWatch.errors.push(error.message));
+                        let scans = 0;
+                        const partial = chokidar.watch({watched:?}, {{
+                            ignored: path => {{
+                                if (path.endsWith('/nested/source.ts')) {{ scans++; throw new Error('scan failure'); }}
+                                return false;
+                            }},
+                        }}).on('error', error => failedWatch.errors.push(error.message));
+                        const independent = () => {{}};
+                        const shared = fs.watchFile({watched:?}, {{ interval: 50 }}, independent);
+                        shared.on('close', () => {{ throw new Error('shared close failure'); }});
+                        const cleanup = chokidar.watch({watched:?}).on('ready', () => {{
+                            fs.unwatchFile({watched:?}, independent);
+                            cleanup.unwatch({watched:?});
+                        }}).on('error', error => failedWatch.errors.push(error.message));
+                        globalThis.failedWatchHandles = [ready, added, partial, cleanup];
+                        globalThis.failedWatchScans = () => scans;
+                    }});
+                    "
+                ))
+                .await
+                .expect("run failing watcher callbacks");
+            runtime
+                .eval(
+                    "failedWatch.closed = failedWatchHandles.map(watcher => watcher.closed); failedWatch.scans = failedWatchScans();",
+                )
+                .await
+                .expect("inspect terminal watcher state");
+            let result = get_global_json(&runtime, "failedWatch").await;
+            let mut errors = result["errors"]
+                .as_array()
+                .expect("callback errors")
+                .iter()
+                .map(|value| value.as_str().expect("error message"))
+                .collect::<Vec<_>>();
+            errors.sort_unstable();
+            assert_eq!(
+                errors,
+                vec![
+                    "add failure",
+                    "ready failure",
+                    "scan failure",
+                    "shared close failure"
+                ]
+            );
+            assert_eq!(result["closed"], json!([true, true, true, true]));
+            assert_eq!(result["scans"], json!(1));
+            let counts = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(counts["vfsWatchers"], json!(0));
+            assert_eq!(counts["timerHandles"], json!(0));
+        });
+    }
+
+    #[test]
+    fn pijs_chokidar_owner_scope_and_reset_prevent_stale_rearming() {
+        futures::executor::block_on(async {
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let workspace = temp_dir.path().join("workspace");
+            let ext_a = temp_dir.path().join("ext-a");
+            let ext_b = temp_dir.path().join("ext-b");
+            for path in [&workspace, &ext_a, &ext_b] {
+                std::fs::create_dir(path).expect("scope directory");
+            }
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy(
+                Arc::clone(&clock),
+                PiJsRuntimeConfig {
+                    cwd: workspace.display().to_string(),
+                    ..PiJsRuntimeConfig::default()
+                },
+                None,
+            )
+            .await
+            .expect("create runtime");
+            runtime.add_extension_root_with_id(ext_a.clone(), Some("ext.a"));
+            runtime.add_extension_root_with_id(ext_b.clone(), Some("ext.b"));
+            let script = format!(
+                r"
+                globalThis.chokidarScope = {{ denials: [], owners: [], errors: [] }};
+                import('chokidar').then(chokidar => {{
+                    globalThis.scopedChokidar = chokidar;
+                    return __pi_with_extension_async(__pi_test_secret, 'ext.a', async () => {{
+                        const options = {{ cwd: {ext_a:?}, ignoreInitial: true, atomic: false, interval: 50 }};
+                        globalThis.scopedWatcher = chokidar.watch('.', options)
+                            .on('all', () => chokidarScope.owners.push(__pi_get_current_extension_id()))
+                            .on('error', error => chokidarScope.errors.push(error.code));
+                        Object.defineProperty(options, 'cwd', {{ get() {{ throw new Error('mutable options accessed'); }} }});
+                        globalThis.deniedScan = chokidar.watch([{workspace:?}, {ext_b:?}])
+                            .on('error', error => chokidarScope.errors.push(error.code));
+                    }}).then(() => __pi_with_extension_async(__pi_test_secret, 'ext.b', async () => {{
+                        for (const operation of [
+                            () => scopedWatcher.add('.'), () => scopedWatcher.unwatch('.'),
+                            () => scopedWatcher.on('add', () => {{}}), () => scopedWatcher.off('add', () => {{}}),
+                            () => scopedWatcher.removeAllListeners(), () => scopedWatcher.getWatched(),
+                            () => scopedWatcher.closed, () => scopedWatcher.close(),
+                        ]) {{
+                            try {{ operation(); chokidarScope.denials.push('allowed'); }}
+                            catch (error) {{ chokidarScope.denials.push(error.code); }}
+                        }}
+                    }}));
+                }});
+                "
+            );
+            runtime
+                .eval(&privileged_test_script(&runtime, &script))
+                .await
+                .expect("register owner-scoped recursive watcher");
+            std::fs::write(ext_a.join("result.ts"), "owner result").expect("owner source");
+            advance_clock_and_drain(&runtime, &clock, 50).await;
+            let before = get_global_json(&runtime, "chokidarScope").await;
+            assert_eq!(before["denials"], json!(vec!["EACCES"; 8]));
+            assert_eq!(before["owners"], json!(["ext.a"]));
+            assert_eq!(before["errors"], json!(["EACCES"]));
+
+            let reset = call_global_fn_json(&runtime, "__pi_reset_extension_runtime_state").await;
+            assert_eq!(reset["after"]["vfsWatchers"], json!(0));
+            assert_eq!(reset["after"]["timerHandles"], json!(0));
+            runtime
+                .eval(&privileged_test_script(
+                    &runtime,
+                    &format!(
+                        r"
+                        __pi_with_extension_async(__pi_test_secret, 'ext.a', async () => {{
+                            try {{ scopedWatcher.add('.'); chokidarScope.stale = 'allowed'; }}
+                            catch (error) {{ chokidarScope.stale = error.code; }}
+                            scopedWatcher.close();
+                            chokidarScope.watched = scopedWatcher.getWatched();
+                        }}).then(() => __pi_with_extension_async(__pi_test_secret, 'ext.b', async () => {{
+                            globalThis.freshScopedWatcher = scopedChokidar.watch({ext_b:?}, {{ ignoreInitial: true }});
+                        }}));
+                        "
+                    ),
+                ))
+                .await
+                .expect("held facade cannot rearm after reset");
+            runtime
+                .eval(&privileged_test_script(
+                    &runtime,
+                    "__pi_with_extension_async(__pi_test_secret, 'ext.a', async () => scopedWatcher.close());",
+                ))
+                .await
+                .expect("stale close leaves new owner alone");
+            let after = get_global_json(&runtime, "chokidarScope").await;
+            assert_eq!(after["stale"], json!("ERR_FS_WATCHER_CLOSED"));
+            assert_eq!(after["watched"], json!({}));
+            assert_eq!(after["owners"], json!(["ext.a"]));
+            let fresh = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(fresh["vfsWatchers"], json!(2));
+            runtime
+                .eval(&privileged_test_script(
+                    &runtime,
+                    "__pi_with_extension_async(__pi_test_secret, 'ext.b', async () => freshScopedWatcher.close());",
+                ))
+                .await
+                .expect("close fresh owner watcher");
+            let closed = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(closed["vfsWatchers"], json!(0));
+            assert_eq!(closed["timerHandles"], json!(0));
+        });
+    }
+
+    #[test]
+    fn pijs_chokidar_rediscovers_recreated_root_until_closed() {
+        futures::executor::block_on(async {
+            let temp_dir = tempfile::tempdir().expect("tempdir");
+            let root = temp_dir.path().join("watched");
+            std::fs::create_dir(&root).expect("root directory");
+            let original = root.join("original.ts");
+            let original_path = original.to_string_lossy().replace('\\', "/");
+            let root_path = root.to_string_lossy().replace('\\', "/");
+            std::fs::write(&original, "original").expect("original source");
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy(
+                Arc::clone(&clock),
+                PiJsRuntimeConfig {
+                    cwd: temp_dir.path().display().to_string(),
+                    ..PiJsRuntimeConfig::default()
+                },
+                None,
+            )
+            .await
+            .expect("create runtime");
+            runtime
+                .eval(&format!(
+                    r"
+                    globalThis.rootWatch = {{ events: [], errors: [] }};
+                    import('chokidar').then(chokidar => {{
+                        globalThis.rootWatcher = chokidar.watch({root:?}, {{ ignoreInitial: true, interval: 50, atomic: false }})
+                            .on('all', (event, path) => rootWatch.events.push([event, path]))
+                            .on('error', error => rootWatch.errors.push(error.message));
+                    }});
+                    "
+                ))
+                .await
+                .expect("watch removable root");
+            std::fs::rename(&root, temp_dir.path().join("retired")).expect("move root away");
+            advance_clock_and_drain(&runtime, &clock, 50).await;
+            assert_eq!(
+                get_global_json(&runtime, "rootWatch").await["events"],
+                json!([["unlink", original_path], ["unlinkDir", root_path]])
+            );
+            let missing = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(missing["vfsWatchers"], json!(1));
+            std::fs::create_dir(&root).expect("recreate root");
+            let recreated = root.join("new.ts");
+            let recreated_path = recreated.to_string_lossy().replace('\\', "/");
+            std::fs::write(&recreated, "new").expect("new source");
+            advance_clock_and_drain(&runtime, &clock, 50).await;
+            let result = get_global_json(&runtime, "rootWatch").await;
+            assert_eq!(
+                result["events"],
+                json!([
+                    ["unlink", original_path],
+                    ["unlinkDir", root_path],
+                    ["addDir", root_path],
+                    ["add", recreated_path],
+                ])
+            );
+            assert_eq!(result["errors"], json!([]));
+            runtime
+                .eval("rootWatcher.close();")
+                .await
+                .expect("close root watcher");
+            std::fs::write(&recreated, "after close").expect("write after close");
+            advance_clock_and_drain(&runtime, &clock, 500).await;
+            assert_eq!(get_global_json(&runtime, "rootWatch").await, result);
+            let closed = call_global_fn_json(&runtime, "__pi_runtime_registry_snapshot").await;
+            assert_eq!(closed["vfsWatchers"], json!(0));
+            assert_eq!(closed["timerHandles"], json!(0));
+        });
+    }
+
     #[test]
     fn pijs_crash_interrupt_budget_stops_infinite_loop() {
         futures::executor::block_on(async {
@@ -43178,6 +44632,373 @@ import("node:fs").then(fs => {
         });
     }
 
+    const PROCESS_OUTPUT_TEST_HOST: &str = r"
+let nextPeer = 0, nextTimer = 0, pollingHandle = null;
+const peers = new Map();
+const scheduled = new Map();
+const peer = index => peers.get('output-peer-' + index);
+export function stats(index) {
+  const state = peer(index);
+  return { polls: state.polls, reads: { ...state.reads }, demand: state.demand,
+    writes: state.writes.slice(), ends: state.ends, kills: state.kills,
+    closes: state.closes, cancelled: state.cancelled,
+    timers: [...scheduled.values()].filter(timer => timer.handle === state.handle).length };
+}
+export function queue(index, name, value) {
+  peer(index).queues[name].push(Buffer.from(value));
+}
+export function eof(index, name) { peer(index).ended[name] = true; }
+export function exited(index, code = 0, signal = null) {
+  const state = peer(index);
+  state.exit = { code, signal };
+  state.exited = true;
+}
+export function terminal(index, error = null, signal = null) {
+  const state = peer(index);
+  state.ended.stdout = state.ended.stderr = true;
+  state.terminal = { code: signal || error ? null : 0, signal, error };
+}
+export function step(index) {
+  const state = peer(index);
+  const pending = [...scheduled.entries()].find(([, timer]) => timer.handle === state.handle);
+  if (!pending) throw new Error('No scheduled output poll for ' + index);
+  scheduled.delete(pending[0]);
+  pending[1].callback();
+}
+export function legacyData(index, chunk) { peer(index).onChunk(chunk); }
+export function legacyEnd(index, result = { code: 0 }) { peer(index).resolve(result); }
+const setTimeout = callback => {
+  const id = ++nextTimer;
+  scheduled.set(id, { handle: pollingHandle, callback });
+  return id;
+};
+const clearTimeout = id => scheduled.delete(id);
+const __pi_process_session_poll_native = (handle, options) => {
+  const state = peers.get(handle);
+  pollingHandle = handle;
+  state.polls++;
+  const demand = options === undefined
+    ? { stdout: Infinity, stderr: Infinity } : JSON.parse(options);
+  state.demand = demand;
+  const frames = state.controls.splice(0);
+  const failed = state.terminal && (state.terminal.error || state.terminal.signal);
+  for (const name of ['stdout', 'stderr']) {
+    if (failed || demand[name === 'stdout' ? 'discardStdout' : 'discardStderr']) {
+      state.queues[name] = [];
+      state.discard[name] = true;
+    }
+    let remaining = demand[name];
+    while (!state.discard[name] && remaining > 0 && state.queues[name].length) {
+      const chunk = state.queues[name][0];
+      const count = Math.min(8192, remaining, chunk.length);
+      frames.push({ stream: name, data: chunk.subarray(0, count).toString('base64') });
+      state.reads[name] += count;
+      remaining -= count;
+      if (count === chunk.length) state.queues[name].shift();
+      else state.queues[name][0] = chunk.subarray(count);
+    }
+  }
+  const eof = Object.fromEntries(['stdout', 'stderr'].map(name => [name,
+    state.ended[name] && (state.discard[name] || state.queues[name].length === 0)]));
+  const exit = state.exit;
+  state.exit = null;
+  return JSON.stringify({ frames, exit, eof,
+    terminal: state.terminal && (failed || (eof.stdout && eof.stderr)) ? state.terminal : null });
+};
+const __pi_process_session_write_native = (handle, id, data) => {
+  const state = peers.get(handle);
+  state.writes.push(Buffer.from(data, 'base64').toString('utf8'));
+  state.controls.push({ writeId: id });
+  return true;
+};
+const __pi_process_session_end_native = (handle, id) => {
+  const state = peers.get(handle);
+  state.ends++;
+  state.controls.push({ writeId: id, end: true });
+  return true;
+};
+const __pi_process_session_kill_native = handle => {
+  const state = peers.get(handle);
+  if (state.exited) return false;
+  state.kills++;
+  return true;
+};
+const __pi_process_session_close_native = handle => { peers.get(handle).closes++; };
+const __pi_cancel_hostcall_native = handle => {
+  const state = peers.get(handle);
+  if (state.cancelled) return false;
+  state.cancelled++;
+  return true;
+};
+const globalThis = { pi: { exec: (_command, _args, options) => {
+  const index = nextPeer++;
+  const handle = 'output-peer-' + index;
+  const state = { handle, queues: { stdout: [], stderr: [] }, controls: [],
+    ended: { stdout: false, stderr: false }, discard: { stdout: false, stderr: false },
+    reads: { stdout: 0, stderr: 0 }, polls: 0, demand: null, writes: [], ends: 0,
+    kills: 0, closes: 0, cancelled: 0, exit: null, exited: false, terminal: null };
+  peers.set(handle, state);
+  if (options.persistent) return Promise.resolve({ session: handle, pid: index + 1 });
+  state.onChunk = options.onChunk;
+  const request = new Promise(resolve => { state.resolve = resolve; });
+  request.__pi_call_id = handle;
+  return request;
+} } };
+";
+
+    fn assert_process_output_fixture(source: &str, expected_checks: usize) {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock_and_config(
+                Arc::clone(&clock),
+                PiJsRuntimeConfig {
+                    disk_cache_dir: None,
+                    ..PiJsRuntimeConfig::default()
+                },
+            )
+            .await
+            .expect("create process-output runtime");
+            {
+                let mut state = runtime.module_state.borrow_mut();
+                let module = state
+                    .static_virtual_modules
+                    .get("node:child_process")
+                    .expect("child-process module")
+                    .clone();
+                state.dynamic_virtual_modules.insert(
+                    "pijs://process-output-fixture".to_string(),
+                    format!("{PROCESS_OUTPUT_TEST_HOST}\n{module}"),
+                );
+            }
+            let fixture = [
+                "globalThis.processOutputFixture = { done: false };\n(async () => {\n",
+                WEB_STREAM_TEST_HELPERS,
+                source,
+                "\n})().then(checks => { globalThis.processOutputFixture = { done: true, checks }; }, error => { globalThis.processOutputFixture = { done: false, error: String(error.stack || error) }; });",
+            ]
+            .concat();
+            runtime
+                .eval(&fixture)
+                .await
+                .expect("evaluate process-output fixture");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "processOutputFixture").await;
+            assert_eq!(result["done"], serde_json::json!(true), "{result}");
+            assert_eq!(
+                result["checks"].as_array().map(Vec::len),
+                Some(expected_checks),
+                "{result}",
+            );
+        });
+    }
+
+    #[test]
+    fn pijs_child_process_output_readers_preserve_delayed_bytes_and_independent_pressure() {
+        assert_process_output_fixture(
+            r"
+const { spawn, queue, eof, exited, terminal, step, stats } = await import('pijs://process-output-fixture');
+const { Readable, Writable } = await import('node:stream');
+const child = spawn('protocol-peer');
+const trace = [];
+child.on('exit', () => trace.push('exit'));
+child.on('close', () => trace.push('close'));
+await tick();
+queue(0, 'stdout', Buffer.from('delayed €\n'));
+queue(0, 'stderr', Buffer.from('diagnostic'));
+step(0);
+check(stats(0).reads.stdout === 0 && stats(0).reads.stderr === 0, 'absent consumers do not pull native output');
+check(child.stdout instanceof Readable && child.stderr instanceof Readable, 'both output endpoints are real Readables');
+check(child.stdout.read(4) === null, 'explicit read registers demand without fabricating bytes');
+await tick();
+step(0);
+check(child.stdout.read(4).toString() === 'dela', 'a delayed framed reader receives the original bytes');
+check(child.stdout.read().toString() === 'yed €\n', 'framed reads retain the unread suffix');
+check(stats(0).reads.stderr === 0, 'stdout demand does not drain unread stderr');
+
+let releaseWrite;
+const written = [];
+const sink = new Writable({ highWaterMark: 1, write(chunk, _encoding, callback) {
+  written.push(chunk.toString()); releaseWrite = callback;
+} });
+child.stderr.pipe(sink);
+await tick();
+step(0);
+await tick();
+check(written.join('') === 'diagnostic' && child.stderr.isPaused(), 'a slow pipe receives bytes and pauses its source');
+queue(0, 'stderr', Buffer.alloc(256 * 1024, 115));
+step(0);
+const heldReads = stats(0).reads.stderr;
+for (let i = 0; i < 5; i++) { await tick(); step(0); }
+check(stats(0).reads.stderr === heldReads && child.stderr.readableLength <= child.stderr.readableHighWaterMark, 'paused output remains bounded across repeated native polls');
+let acknowledged = false;
+child.stdin.write('request\n', error => { if (error) throw error; acknowledged = true; });
+step(0);
+await tick();
+check(acknowledged && stats(0).writes.join('') === 'request\n', 'write acknowledgements survive unrelated output backpressure');
+
+const input = child.stdout[Symbol.asyncIterator]();
+const next = input.next();
+await tick();
+queue(0, 'stdout', [0, 255, 128]);
+step(0);
+const received = await success(next, 'stdout iterator read');
+check(Buffer.from(received.value).toString('hex') === '00ff80', 'async iteration preserves arbitrary output bytes');
+await success(input.return(), 'early stdout iterator exit');
+step(0);
+check(stats(0).demand.discardStdout && !stats(0).demand.discardStderr && stats(0).kills === 0, 'iterator cancellation retires only its owned output endpoint');
+check(['data', 'end', 'error', 'close'].every(name => child.stdout.listenerCount(name) === 0), 'cancelled iterator releases its stream listeners');
+
+child.stderr.unpipe(sink);
+releaseWrite();
+check(['data', 'end', 'error', 'close'].every(name => child.stderr.listenerCount(name) === 0), 'unpipe releases source listeners');
+check(['drain', 'error', 'close', 'finish'].every(name => sink.listenerCount(name) === 0), 'unpipe releases destination listeners');
+child.stderr.resume();
+eof(0, 'stdout'); eof(0, 'stderr');
+exited(0); terminal(0);
+for (let i = 0; i < 40 && trace.at(-1) !== 'close'; i++) {
+  await tick();
+  if (trace.at(-1) !== 'close') step(0);
+}
+await tick();
+check(trace.join(',') === 'exit,close' && child.stderr.readableEnded, 'exit and close settle once after remaining output drains');
+check(stats(0).closes === 1 && stats(0).timers === 0, 'terminal delivery retires the native handle and polling timer');
+return checks;
+",
+            16,
+        );
+    }
+
+    #[test]
+    fn pijs_child_process_output_exit_flush_and_failures_keep_terminal_ownership() {
+        assert_process_output_fixture(
+            r"
+const { spawn, queue, eof, exited, terminal, step, stats } = await import('pijs://process-output-fixture');
+const { createInterface } = await import('node:readline');
+const idle = spawn('close-only-peer');
+const idleEvents = [];
+idle.on('exit', () => idleEvents.push('exit'));
+idle.on('close', () => idleEvents.push('close'));
+await tick();
+queue(0, 'stdout', 'unused stdout'); queue(0, 'stderr', 'unused stderr');
+exited(0); terminal(0);
+step(0);
+check(idleEvents.join(',') === 'exit', 'root exit publishes before undrained outputs close');
+check(idle.kill() === false, 'an exited root cannot be signalled again');
+await tick();
+step(0);
+await tick();
+check(idleEvents.join(',') === 'exit,close' && idle.stdout.readableEnded && idle.stderr.readableEnded, 'close-only callers automatically drain both outputs after exit');
+check(stats(0).closes === 1 && stats(0).timers === 0, 'automatic drainage releases its process and timer');
+
+const late = spawn('exit-reader-peer');
+let reply;
+late.on('exit', () => {
+  reply = (async () => { let text = ''; for await (const chunk of late.stdout) text += chunk; return text; })();
+});
+await tick();
+queue(1, 'stdout', 'read from exit\n');
+exited(1); terminal(1);
+step(1);
+await tick();
+step(1);
+check(await success(reply, 'reader attached during exit') === 'read from exit\n', 'synchronous exit listeners can attach before automatic drainage');
+check(late.stdout.closed && late.stderr.closed, 'normal EOF closes both endpoints');
+
+const failed = spawn('failed-peer');
+const failureTrace = [];
+failed.on('error', error => failureTrace.push(error.message));
+failed.on('close', () => failureTrace.push('close'));
+failed.stdout.setEncoding('utf8');
+const lines = createInterface({ input: failed.stdout });
+const line = lines[Symbol.asyncIterator]().next();
+const outcome = line.then(value => ({ value }), error => ({ error }));
+let raw = '';
+failed.stdout.on('data', chunk => { raw += chunk; });
+await tick();
+queue(2, 'stdout', [0x34, 0x32, 0xe2, 0x82]);
+step(2);
+await tick();
+check(raw === '42', 'decoder retains incomplete UTF-8 before terminal failure');
+terminal(2, 'owned transport failed');
+step(2);
+const result = await success(outcome, 'failed protocol reader');
+check(result.error?.message === 'owned transport failed' && raw === '42', 'failed EOF rejects readers without emitting a truncated final protocol line');
+check(!failed.stdout.readableEnded && failed.stdout.destroyed && failed.stdout.closed, 'failed output preserves error state instead of clean EOF');
+check(failureTrace.join(',') === 'owned transport failed,close' && stats(2).closes === 1, 'failure and child close publish once');
+const lateFailure = failed.stdout[Symbol.asyncIterator]().next().then(() => null, error => error);
+check((await success(lateFailure, 'late failed iterator')).message === 'owned transport failed', 'late iterators retain the terminal failure');
+check(lines.closed && failed.stdout.listenerCount('end') === 0 && failed.stdout.listenerCount('close') === 0, 'failure retires readline and iterator lifecycle listeners');
+
+const cancelled = spawn('cancelled-peer');
+cancelled.stdout.setEncoding('utf8');
+const cancelledLines = createInterface({ input: cancelled.stdout });
+let cancellationSettled = false;
+const cancellation = cancelledLines[Symbol.asyncIterator]().next().then(
+  value => { cancellationSettled = true; return { value }; },
+  error => { cancellationSettled = true; return { error }; },
+);
+let cancelledRaw = '';
+cancelled.stdout.on('data', chunk => { cancelledRaw += chunk; });
+await tick();
+queue(3, 'stdout', [0x34, 0x32, 0xe2, 0x82]);
+step(3);
+await tick();
+check(cancelled.kill('SIGTERM'), 'cancellation retains the live native handle');
+eof(3, 'stdout'); eof(3, 'stderr');
+step(3);
+await tick();
+check(!cancellationSettled && !cancelled.stdout.readableEnded && cancelledRaw === '42', 'EOF racing cancellation waits for failed terminal acknowledgement');
+terminal(3, null, 'SIGTERM');
+step(3);
+const interrupted = await success(cancellation, 'cancelled protocol read');
+check(interrupted.error?.code === 'ERR_STREAM_PREMATURE_CLOSE' && cancelledRaw === '42', 'cancellation never flushes partial UTF-8 or fabricates protocol success');
+check(stats(3).kills === 1 && stats(3).closes === 1 && stats(3).timers === 0, 'cancellation owns one kill and one terminal release');
+return checks;
+",
+            16,
+        );
+    }
+
+    #[test]
+    fn pijs_child_process_legacy_readable_backlog_is_retained_and_bounded() {
+        assert_process_output_fixture(
+            r"
+const { spawn, legacyData, legacyEnd, stats } = await import('pijs://process-output-fixture');
+const child = spawn('text-peer', [], { stdio: ['ignore', 'pipe', 'pipe'] });
+const trace = [];
+child.on('exit', () => trace.push('exit'));
+child.on('close', () => trace.push('close'));
+legacyData(0, { stdout: 'delayed €\n' });
+check(child.stdout.readableLength > 0, 'legacy transport retains data before a reader attaches');
+const chunks = [];
+child.stdout.on('data', chunk => chunks.push(chunk.toString()));
+await tick();
+check(chunks.join('') === 'delayed €\n', 'delayed legacy consumer receives its complete response');
+legacyEnd(0);
+await tick();
+check(trace.join(',') === 'exit,close' && child.stdout.readableEnded, 'legacy EOF uses the same Readable lifecycle');
+
+const overflow = spawn('unconsumed-peer', [], { stdio: ['ignore', 'pipe', 'pipe'] });
+const errors = [];
+let closes = 0;
+overflow.on('error', error => errors.push(error.code));
+overflow.on('close', () => { closes++; });
+const block = 'x'.repeat(1024 * 1024);
+for (let i = 0; i < 5; i++) legacyData(1, { stdout: block });
+await tick();
+check(errors.join(',') === 'ERR_PI_PROCESS_OUTPUT_LIMIT' && closes === 1, 'push-only overflow fails explicitly and settles once');
+check(stats(1).cancelled === 1 && overflow.killed, 'overflow cancels the existing host request exactly once');
+check(overflow.stdout.readableLength === 0 && overflow.stdout.destroyed && !overflow.stdout.readableEnded, 'overflow releases buffered bytes without a successful EOF');
+legacyData(1, { stdout: 'late bytes' });
+legacyEnd(1);
+await tick();
+check(closes === 1 && errors.length === 1 && overflow.stdout.readableLength === 0, 'late legacy data and completion cannot reopen cancelled output');
+return checks;
+",
+            7,
+        );
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn pijs_child_process_abort_signal_owns_cancellation_through_terminal_close() {
@@ -43330,7 +45151,9 @@ result.liveBeforeTerminal = { events: live.events.slice(), kills: counts().kills
 feed(1, { frames: [], terminal: { code: null, signal: 'SIGTERM' } });
 result.live = { events: live.events, listeners: liveSignal.listeners.size,
   killAfterClose: live.child.kill() };
+const siblingClosed = new Promise(resolve => sibling.child.once('close', resolve));
 feed(2, { frames: [], terminal: { code: 0 } });
+await siblingClosed;
 const settledKills = counts().kills.length;
 siblingSignal.controller.abort('too late');
 result.completed = { events: sibling.events, listeners: siblingSignal.listeners.size,
@@ -43588,8 +45411,10 @@ globalThis.__spawn_abort_result = result;
                         await Promise.resolve();
                         return trace;
                       }
-                      function finish(trace, frames = []) {
+                      async function finish(trace, frames = []) {
+                        const closed = new Promise(resolve => trace.child.once('close', resolve));
                         feed({ frames, terminal: { code: 0 } });
+                        await closed;
                         return {
                           stdout: trace.stdout,
                           stderr: trace.stderr,
@@ -43601,7 +45426,7 @@ globalThis.__spawn_abort_result = result;
                       const utf8 = await start('utf-8');
                       feed({ frames: [frame('stdout', [0x41, 0xe2]), frame('stderr', [0xf0, 0x9f])] });
                       feed({ frames: [frame('stdout', [0x82]), frame('stderr', [0x9a])] });
-                      result.utf8 = finish(utf8, [
+                      result.utf8 = await finish(utf8, [
                         frame('stdout', [0xac, 0x42]),
                         frame('stderr', [0x80, 0xe2]),
                       ]);
@@ -43610,45 +45435,45 @@ globalThis.__spawn_abort_result = result;
                       feed({ frames: [frame('stdout', [0x41])] });
                       feed({ frames: [frame('stdout', [0x00, 0xac, 0x20, 0x3d, 0xd8])] });
                       feed({ frames: [frame('stdout', [0x80])] });
-                      result.utf16 = finish(utf16, [frame('stdout', [0xde, 0x21, 0x00])]);
+                      result.utf16 = await finish(utf16, [frame('stdout', [0xde, 0x21, 0x00])]);
 
                       const base64 = await start('base64');
                       feed({ frames: [frame('stdout', [1])] });
                       feed({ frames: [frame('stdout', [2])] });
                       feed({ frames: [frame('stdout', [3, 4])] });
-                      result.base64 = finish(base64, [frame('stdout', [5])]);
+                      result.base64 = await finish(base64, [frame('stdout', [5])]);
 
                       const base64url = await start('base64url');
                       feed({ frames: [frame('stdout', [251])] });
                       feed({ frames: [frame('stdout', [255])] });
                       feed({ frames: [frame('stdout', [255, 251])] });
-                      result.base64url = finish(base64url, [frame('stdout', [255])]);
+                      result.base64url = await finish(base64url, [frame('stdout', [255])]);
 
                       const raw = await start(false);
-                      result.raw = finish(raw, [frame('stdout', [0, 255, 128])]);
+                      result.raw = await finish(raw, [frame('stdout', [0, 255, 128])]);
 
                       const rejected = await start('utf8');
                       feed({ frames: [frame('stdout', [0xe2])] });
                       let invalidEncoding = false;
                       try { rejected.child.stdout.setEncoding('not-an-encoding'); }
                       catch (error) { invalidEncoding = error instanceof TypeError; }
-                      result.rejected = finish(rejected, [frame('stdout', [0x82, 0xac])]);
+                      result.rejected = await finish(rejected, [frame('stdout', [0x82, 0xac])]);
                       result.rejected.invalidEncoding = invalidEncoding;
 
                       const replaced = await start('utf8');
                       feed({ frames: [frame('stdout', [0xe2])] });
                       result.sameStream = replaced.child.stdout.setEncoding('hex') === replaced.child.stdout;
-                      result.replaced = finish(replaced, [frame('stdout', [0x82, 0xac])]);
+                      result.replaced = await finish(replaced, [frame('stdout', [0x82, 0xac])]);
 
                       const reset = await start('utf8');
                       feed({ frames: [frame('stdout', [0xe2])] });
                       reset.child.stdout.setEncoding('utf8');
-                      result.reset = finish(reset, [frame('stdout', [0x82, 0xac])]);
+                      result.reset = await finish(reset, [frame('stdout', [0x82, 0xac])]);
 
                       for (const [name, encoding] of [['default', undefined], ['null', null], ['empty', '']]) {
                         const defaults = await start(encoding);
                         feed({ frames: [frame('stdout', [0xe2])] });
-                        result[name] = finish(defaults, [frame('stdout', [0x82, 0xac])]);
+                        result[name] = await finish(defaults, [frame('stdout', [0x82, 0xac])]);
                       }
                       result.closedSessions = closedSessions();
                       globalThis.__pipe_decoder_result = result;
@@ -43669,10 +45494,10 @@ globalThis.__spawn_abort_result = result;
                     ["stdout", "data", "A"],
                     ["stdout", "data", "€B"],
                     ["stderr", "data", "🚀"],
-                    ["stdout", "end"],
-                    ["stderr", "data", "\u{fffd}"],
-                    ["stderr", "end"],
                     ["exit", 0, null],
+                    ["stderr", "data", "\u{fffd}"],
+                    ["stdout", "end"],
+                    ["stderr", "end"],
                     ["close", 0, null]
                 ])
             );
@@ -43681,10 +45506,10 @@ globalThis.__spawn_abort_result = result;
                 actual["base64"]["events"],
                 serde_json::json!([
                     ["stdout", "data", "AQID"],
+                    ["exit", 0, null],
                     ["stdout", "data", "BAU="],
                     ["stdout", "end"],
                     ["stderr", "end"],
-                    ["exit", 0, null],
                     ["close", 0, null]
                 ])
             );
@@ -43697,10 +45522,9 @@ globalThis.__spawn_abort_result = result;
             assert_eq!(actual["rejected"]["stdout"], serde_json::json!(["€"]));
             assert_eq!(actual["sameStream"], true);
             assert_eq!(actual["replaced"]["stdout"], serde_json::json!(["82ac"]));
-            assert_eq!(
-                actual["reset"]["stdout"],
-                serde_json::json!(["\u{fffd}\u{fffd}"])
-            );
+            // Reapplying the current encoding must retain an incomplete
+            // character in the shared Readable decoder.
+            assert_eq!(actual["reset"]["stdout"], serde_json::json!(["€"]));
             for name in ["default", "null", "empty"] {
                 assert_eq!(actual[name]["stdout"], serde_json::json!(["€"]), "{name}");
             }
@@ -43723,9 +45547,15 @@ globalThis.__spawn_abort_result = result;
                     "{name}: {events:?}"
                 );
                 assert_eq!(
-                    &events[events.len() - 2..],
+                    events.iter().filter(|event| event[0] == "exit").count(),
+                    1,
+                    "{name}"
+                );
+                assert_eq!(
+                    &events[events.len() - 3..],
                     &[
-                        serde_json::json!(["exit", 0, null]),
+                        serde_json::json!(["stdout", "end"]),
+                        serde_json::json!(["stderr", "end"]),
                         serde_json::json!(["close", 0, null]),
                     ],
                     "{name}"
@@ -44128,11 +45958,11 @@ globalThis.__spawn_abort_result = result;
                 assert_eq!(
                     result["events"],
                     serde_json::json!([
+                        "child:exit",
                         format!("stdout:{event}"),
                         "stdout:close",
                         format!("stderr:{event}"),
                         "stderr:close",
-                        "child:exit",
                         "child:close",
                     ]),
                     "{mode}"
@@ -45589,7 +47419,7 @@ globalThis.__spawn_abort_result = result;
                         });
 
                         try {
-                            zlib.createGzip();
+                            zlib.createBrotliCompress();
                             globalThis.zlibResults.unsupported = 'missing throw';
                         } catch (err) {
                             globalThis.zlibResults.unsupported = String(err && err.message || err);
@@ -45616,8 +47446,254 @@ globalThis.__spawn_abort_result = result;
             assert!(
                 r["unsupported"]
                     .as_str()
-                    .is_some_and(|msg| msg.contains("createGzip"))
+                    .is_some_and(|msg| msg.contains("createBrotliCompress"))
             );
+        });
+    }
+
+    #[test]
+    fn pijs_zlib_streams_emit_before_finish_flush_and_preserve_binary_data() {
+        assert_web_stream_fixture(
+            r"
+const zlib = await import('node:zlib');
+const { Readable, Writable, Transform, promises } = await import('node:stream');
+const input = Buffer.from(Array.from({ length: 131072 }, (_, index) => index % 251));
+for (const [encode, decode] of [
+    [zlib.createGzip, zlib.createGunzip],
+    [zlib.createDeflate, zlib.createInflate],
+    [zlib.createDeflateRaw, zlib.createInflateRaw],
+]) {
+    const encoder = encode({ level: 0, chunkSize: 1024 });
+    const chunks = [], progress = defer();
+    let outputBytes = 0;
+    encoder.on('data', value => {
+        chunks.push(value);
+        outputBytes += value.byteLength;
+        if (outputBytes > 32) progress.resolve();
+    });
+    const encoding = promises.finished(encoder);
+    const first = new Promise((resolve, reject) => encoder.write(input.subarray(0, 98304), error => error ? reject(error) : resolve()));
+    await success(progress.promise, 'encoded output before final input');
+    check(!encoder.writableEnded && outputBytes > 32, 'native codec emits compressed blocks before end');
+    await success(first, 'first incremental compression write');
+    encoder.end(input.subarray(98304));
+    await success(encoding, 'compression final block');
+    const decoder = decode({ chunkSize: 1024 });
+    const decoded = [];
+    const sink = new Writable({ write(value, encoding, callback) { decoded.push(value); callback(); } });
+    await success(promises.pipeline(Readable.from(chunks), decoder, sink), 'incremental decompression');
+    const output = Buffer.concat(decoded);
+    check(output.length === input.length && output.every((value, index) => value === input[index]), 'streaming codec preserves all binary bytes');
+    check(encoder.bytesWritten === input.length && encoder.closed && decoder.closed, 'successful pipelines close native resources and retain input accounting');
+}
+
+const gzip = zlib.createGzip({ chunkSize: 1024 }), gunzip = zlib.createGunzip({ chunkSize: 1024 });
+let text = '';
+gunzip.on('data', value => { text += value.toString(); });
+const flushing = promises.pipeline(gzip, gunzip);
+gzip.write('visible before close');
+await success(new Promise((resolve, reject) => gzip.flush(zlib.constants.Z_SYNC_FLUSH, error => error ? reject(error) : resolve())), 'sync flush');
+await tick(128);
+check(text === 'visible before close' && !gzip.writableEnded, 'explicit sync flush makes a partial message readable');
+gzip.end(' plus tail');
+await success(flushing, 'finish flushed stream');
+check(text === 'visible before close plus tail', 'flush preserves subsequent input and final checksum');
+
+const invalid = [
+    { level: 10 }, { chunkSize: 63 }, { dictionary: Buffer.from('x') },
+    { windowBits: 14 }, { flush: 4 }, { finishFlush: 0 },
+];
+check(invalid.every(options => { try { zlib.createGzip(options); return false; } catch (_) { return true; } }),
+    'unsupported or unsafe codec options fail at construction');
+const typed = zlib.createGzip();
+check(typed instanceof Transform && typed instanceof zlib.Gzip, 'factories return real Node transform instances');
+typed.close();
+
+const abort = new AbortController(), reason = new Error('pre-aborted codec');
+abort.abort(reason);
+const stopped = zlib.createGzip({ signal: abort.signal });
+const stoppedResult = await settle(promises.finished(stopped), 'pre-aborted zlib stream');
+check(!stoppedResult.ok && stoppedResult.error.name === 'AbortError' && stoppedResult.error.cause === reason && stopped.closed,
+    'pre-aborted construction rejects without retaining a codec');
+return checks;
+",
+            14,
+        );
+    }
+
+    #[test]
+    fn pijs_web_compression_joins_pipeline_and_rejects_invalid_streams() {
+        assert_web_stream_fixture(
+            r"
+const zlib = await import('node:zlib');
+const { Readable, Writable, promises } = await import('node:stream');
+const web = await import('node:stream/web');
+check(web.CompressionStream === CompressionStream && web.DecompressionStream === DecompressionStream,
+    'Web compression constructors are reachable through globals and node:stream/web');
+const storage = Uint8Array.from([255, 0, 1, 2, 3, 128, 254, 99]);
+const expected = storage.subarray(1, 7);
+for (const format of ['gzip', 'deflate', 'deflate-raw']) {
+    const encode = new CompressionStream(format), decode = new DecompressionStream(format), received = [];
+    const source = new ReadableStream({ start(controller) {
+        controller.enqueue(new DataView(storage.buffer, 1, 3));
+        controller.enqueue(storage.subarray(4, 7));
+        controller.close();
+    } });
+    const sink = new WritableStream({ write(value) { received.push(...value); } });
+    const result = await success(promises.pipeline(source, encode, decode, sink), 'Web compression pipeline');
+    check(received.length === expected.length && received.every((value, index) => value === expected[index]),
+        'Web codec supports the format and exact buffer-view boundaries');
+    check(result === sink && !encode.readable.locked && !encode.writable.locked && !decode.readable.locked && !decode.writable.locked,
+        'Web pipelines release every compression endpoint');
+}
+check([CompressionStream, DecompressionStream].every(Type => { try { new Type('brotli'); return false; } catch (error) { return error instanceof TypeError; } }),
+    'unsupported Web formats reject before resource allocation');
+
+const invalid = new CompressionStream('gzip'), invalidReader = invalid.readable.getReader(), invalidWriter = invalid.writable.getWriter();
+const invalidRead = settle(invalidReader.read(), 'invalid Web input reader');
+const invalidWrite = await settle(invalidWriter.write('text is not a BufferSource'), 'invalid Web input write');
+const invalidReadResult = await invalidRead;
+check(!invalidWrite.ok && invalidWrite.error instanceof TypeError && !invalidReadResult.ok && invalidReadResult.error === invalidWrite.error,
+    'invalid Web chunks error both sides with the originating failure');
+invalidReader.releaseLock();
+invalidWriter.releaseLock();
+
+const compressed = zlib.gzipSync(Buffer.from('checksum fixture'));
+const corrupt = Buffer.from(compressed);
+corrupt[corrupt.length - 8] ^= 1;
+const malformed = [
+    compressed.subarray(0, compressed.length - 1),
+    corrupt,
+    Buffer.concat([compressed, compressed]),
+    Buffer.concat([compressed, Buffer.from([99])]),
+];
+for (const payload of malformed) {
+    const decoder = new DecompressionStream('gzip');
+    const writer = decoder.writable.getWriter(), reader = decoder.readable.getReader();
+    const reading = (async () => {
+        try { while (!(await reader.read()).done) {} }
+        finally { reader.releaseLock(); }
+    })();
+    const writing = (async () => {
+        try { await writer.write(payload); await writer.close(); }
+        finally { writer.releaseLock(); }
+    })();
+    const [readResult, writeResult] = await Promise.all([settle(reading, 'malformed Web read'), settle(writing, 'malformed Web write')]);
+    check(!readResult.ok && !writeResult.ok && readResult.error === writeResult.error &&
+        ['Z_DATA_ERROR', 'Z_BUF_ERROR'].includes(readResult.error.code),
+        'truncation, checksum corruption, extra members and trailing data fail closed');
+}
+
+let combined = '';
+const nodeSink = new Writable({ write(value, encoding, callback) { combined += value.toString(); callback(); } });
+await success(promises.pipeline(Readable.from([compressed, compressed]), zlib.createGunzip(), nodeSink), 'concatenated Node gzip');
+check(combined === 'checksum fixturechecksum fixture', 'Node gunzip accepts concatenated gzip members across writes');
+
+const handles = [];
+try {
+    for (let index = 0; index < 32; index++) handles.push(__pi_compression_create_native('gzip', false, false, -1, 1024));
+    let refused = false;
+    try { __pi_compression_create_native('gzip', false, false, -1, 1024); } catch (error) { refused = error.code === 'ERR_PI_COMPRESSION_LIMIT'; }
+    check(handles.length === 32 && refused, 'success and failure release resources while the active-codec quota stays enforced');
+} finally { for (const handle of handles) handle.close(); }
+return checks;
+",
+            15,
+        );
+    }
+
+    #[test]
+    fn pijs_compression_backpressure_and_cancellation_release_inflight_work() {
+        assert_web_stream_fixture(
+            r"
+const zlib = await import('node:zlib');
+const { promises } = await import('node:stream');
+const packed = zlib.gzipSync(Buffer.alloc(1024 * 1024, 65));
+const node = zlib.createGunzip({ chunkSize: 1024, readableHighWaterMark: 2048 });
+const nodeFinished = settle(promises.finished(node), 'cancelled Node codec');
+let callbacks = 0, callbackError;
+node.write(packed, error => { callbacks++; callbackError = error; });
+await tick(128);
+check(callbacks === 0 && node.readableLength >= 2048 && node.readableLength <= 3072 && !node.destroyed,
+    'paused Node output stops inflation and retains the active write');
+const nodeReason = new Error('cancel paused inflate');
+node.destroy(nodeReason);
+const nodeResult = await nodeFinished;
+check(!nodeResult.ok && nodeResult.error === nodeReason && callbacks === 1 && callbackError === nodeReason && node.closed,
+    'Node destruction settles the pending write once with the originating reason');
+
+const decoder = new DecompressionStream('gzip'), writer = decoder.writable.getWriter();
+let settled = false;
+const writing = writer.write(packed).then(value => { settled = true; return { ok: true, value }; },
+    error => { settled = true; return { ok: false, error }; });
+await tick(128);
+check(!settled, 'an unread Web output retains backpressure on a high-expansion input');
+const reader = decoder.readable.getReader();
+const first = await success(reader.read(), 'first bounded Web decompression frame');
+await tick(128);
+check(first.value instanceof Uint8Array && first.value.byteLength <= 65536 && !settled,
+    'one Web read grants only bounded output progress');
+const reason = new Error('cancel Web inflation');
+await success(reader.cancel(reason), 'Web codec cancellation');
+const writeResult = await success(writing, 'cancelled Web writer');
+check(!writeResult.ok && writeResult.error === reason, 'readable cancellation releases the in-flight write with the original reason');
+const closed = await settle(writer.closed, 'cancelled Web writer closure');
+reader.releaseLock();
+writer.releaseLock();
+check(!closed.ok && closed.error === reason && !decoder.readable.locked && !decoder.writable.locked,
+    'cancelled Web endpoints release locks after native cleanup');
+
+const blocked = new DecompressionStream('gzip'), abortWriter = blocked.writable.getWriter();
+let abortSettled = false;
+const activeWrite = abortWriter.write(packed).then(value => { abortSettled = true; return { ok: true, value }; },
+    error => { abortSettled = true; return { ok: false, error }; });
+await tick(128);
+check(!abortSettled, 'writer abort starts with an in-flight backpressured operation');
+const abortReason = new Error('abort a blocked Web writer');
+await success(abortWriter.abort(abortReason), 'backpressured writer abort');
+const activeResult = await success(activeWrite, 'aborted active Web write');
+const abortReader = blocked.readable.getReader();
+const readAbort = await settle(abortReader.read(), 'reader after writer abort');
+abortReader.releaseLock();
+abortWriter.releaseLock();
+check(!activeResult.ok && activeResult.error === abortReason && !readAbort.ok && readAbort.error === abortReason &&
+    !blocked.readable.locked && !blocked.writable.locked,
+    'writer abort releases the pending write and errors the reader without deadlock');
+
+let allCancelled = true;
+const unusedReason = new Error('unused codec');
+for (let index = 0; index < 64; index++) {
+    const unused = new CompressionStream('gzip'), unusedWriter = unused.writable.getWriter();
+    await success(unused.readable.cancel(unusedReason), 'unused codec cancellation');
+    const unusedClosed = await settle(unusedWriter.closed, 'unused writable closure');
+    allCancelled &&= !unusedClosed.ok && unusedClosed.error === unusedReason;
+    unusedWriter.releaseLock();
+}
+check(allCancelled, 'unused cancellation closes the writable and repeatedly returns its native resource quota');
+return checks;
+",
+            9,
+        );
+    }
+
+    #[test]
+    fn pijs_compression_resources_retire_without_guest_cleanup() {
+        futures::executor::block_on(async {
+            let runtime = PiJsRuntime::new().await.expect("create runtime");
+            runtime
+                .eval(
+                    r"
+globalThis.retainedCompressor = new CompressionStream('gzip');
+globalThis.retainedDecompressor = new DecompressionStream('deflate');
+",
+                )
+                .await
+                .expect("allocate native compression resources");
+            assert_eq!(runtime.compression_state.borrow().active_count(), 2);
+            runtime.cancel_native_resources_for_quarantine();
+            assert_eq!(runtime.compression_state.borrow().active_count(), 0);
+            runtime.cancel_native_resources_for_quarantine();
+            assert_eq!(runtime.compression_state.borrow().active_count(), 0);
         });
     }
 
@@ -47853,6 +49929,67 @@ globalThis.__spawn_abort_result = result;
     }
 
     #[test]
+    fn pijs_readable_from_preserves_scalar_payloads_and_rejects_null_yields() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
+                .await
+                .expect("create runtime");
+            runtime
+                .eval(
+                    r"
+                    globalThis.fromPayload = { done: false };
+                    (async () => {
+                        const { Readable, Writable, promises } = await import('node:stream');
+                        const payload = Buffer.from([0, 255, 128, 65]);
+                        const collect = async source => {
+                            const items = [];
+                            for await (const item of source) items.push(item);
+                            return items;
+                        };
+                        const binary = await collect(Readable.from(payload));
+                        const text = await collect(Readable.from('A😀B'));
+                        const empty = await collect(Readable.from(''));
+                        const emptyBuffer = await collect(Readable.from(Buffer.alloc(0)));
+                        const numbers = await collect(Readable.from(Uint8Array.of(1, 2)));
+                        const writes = [];
+                        await promises.pipeline(Readable.from(payload), new Writable({
+                            write(chunk, _, callback) { writes.push([...chunk]); callback(); },
+                        }));
+
+                        let closed = 0, finished = false, code = '';
+                        function* chunks() {
+                            try { yield 'prefix'; yield Promise.resolve(null); yield 'lost suffix'; }
+                            finally { closed++; }
+                        }
+                        const sink = new Writable({ write(_, __, callback) { callback(); } });
+                        sink.on('finish', () => { finished = true; });
+                        try { await promises.pipeline(chunks(), sink); }
+                        catch (error) { code = error.code; }
+                        globalThis.fromPayload = {
+                            done: true, binary: binary.length === 1 && binary[0] === payload,
+                            text, empty, emptyBuffer: emptyBuffer.length === 1 && emptyBuffer[0].length === 0,
+                            numbers, writes, closed, finished, code,
+                        };
+                    })().catch(error => { globalThis.fromPayload.error = String(error); });
+                    ",
+                )
+                .await
+                .expect("evaluate iterable stream payloads");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "fromPayload").await;
+            assert_eq!(
+                result,
+                json!({
+                    "done": true, "binary": true, "text": ["A😀B"], "empty": [""],
+                    "emptyBuffer": true, "numbers": [1, 2], "writes": [[0, 255, 128, 65]],
+                    "closed": 1, "finished": false, "code": "ERR_STREAM_NULL_VALUES",
+                })
+            );
+        });
+    }
+
+    #[test]
     fn pijs_readable_capacity_validates_chunks_and_suppresses_empty_pull_spins() {
         futures::executor::block_on(async {
             let clock = Arc::new(DeterministicClock::new(0));
@@ -49262,6 +51399,203 @@ globalThis.__spawn_abort_result = result;
     }
 
     #[test]
+    fn pijs_writable_normalizes_encoded_chunks_across_scalar_vector_and_file_sinks() {
+        assert_web_stream_fixture(
+            r"
+const { Writable, PassThrough, promises } = await import('node:stream');
+const fs = await import('node:fs');
+for (const vector of [false, true]) {
+    const seen = [];
+    const record = (chunk, encoding) => seen.push({ chunk, encoding });
+    const options = { defaultEncoding: 'hex', highWaterMark: 4,
+        write(chunk, encoding, done) { record(chunk, encoding); done(); },
+    };
+    if (vector) options.writev = (entries, done) => {
+        for (const { chunk, encoding } of entries) record(chunk, encoding);
+        done();
+    };
+    const sink = new Writable(options);
+    if (vector) sink.cork();
+    const finished = promises.finished(sink);
+    sink.write('e282ac');
+    sink.write('AQID', 'base64');
+    const backing = Uint8Array.of(99, 65, 66, 99);
+    sink.write(new DataView(backing.buffer, 1, 2));
+    sink.write(Buffer.alloc(0));
+    sink.write('');
+    check(sink.writableLength === 8, 'pressure counts decoded bytes and empty chunks: ' + vector);
+    sink.end();
+    await success(finished, 'encoded sink completion');
+    check(seen.length === 5 && seen.every(item => Buffer.isBuffer(item.chunk) && item.encoding === 'buffer'), 'every hook receives normalized bytes: ' + vector);
+    check(Buffer.concat(seen.map(item => item.chunk)).toString('hex') === 'e282ac0102034142', 'scalar and vector hooks preserve encodings and view bounds: ' + vector);
+    check(sink.writableLength === 0, 'encoded queue settles to zero: ' + vector);
+}
+
+let textChunk, textEncoding;
+const text = new Writable({ decodeStrings: false, highWaterMark: 3,
+    write(chunk, encoding, done) { textChunk = chunk; textEncoding = encoding; done(); },
+});
+const textFinished = promises.finished(text);
+check(!text.write('e282ac', 'hex') && text.writableLength === 3, 'decodeStrings false retains byte pressure');
+text.end();
+await success(textFinished, 'text-mode sink completion');
+check(textChunk === 'e282ac' && textEncoding === 'hex', 'decodeStrings false preserves text and encoding');
+
+const token = {}, objects = [];
+const objectSink = new Writable({ objectMode: true,
+    write(chunk, encoding, done) { objects.push([chunk, encoding]); done(); },
+});
+const objectFinished = promises.finished(objectSink);
+objectSink.write(token); objectSink.write(undefined); objectSink.end('raw', 'extension-encoding');
+await success(objectFinished, 'object-mode sink completion');
+check(objects[0][0] === token && objects[1][0] === undefined && objects[2][0] === 'raw' && objects[2][1] === 'extension-encoding', 'object mode preserves values and caller encoding');
+
+let webChunk;
+const webSink = Writable.fromWeb(new WritableStream({ write(chunk) { webChunk = chunk; } }));
+const webFinished = promises.finished(webSink);
+webSink.end('e282ac', 'hex');
+await success(webFinished, 'Web sink completion');
+check(Buffer.isBuffer(webChunk) && webChunk.toString('hex') === 'e282ac', 'Web sink adapter receives decoded bytes');
+
+const source = new PassThrough({ defaultEncoding: 'hex' });
+const file = fs.createWriteStream('/tmp/normalized-writable-pipeline.bin');
+const copied = promises.pipeline(source, file);
+source.write('e282ac'); source.end('00ff', 'hex');
+await success(copied, 'encoded file pipeline');
+check(fs.readFileSync('/tmp/normalized-writable-pipeline.bin').toString('hex') === 'e282ac00ff', 'PassThrough file pipeline preserves binary payload instead of literal hex');
+check(file.bytesWritten === 5, 'file progress counts the actual encoded payload');
+return checks;
+",
+            14,
+        );
+    }
+
+    #[test]
+    fn pijs_writable_rejects_invalid_input_without_admitting_work_or_callbacks() {
+        assert_web_stream_fixture(
+            r"
+const { Writable, promises } = await import('node:stream');
+let writes = 0, callbacks = 0;
+const sink = new Writable({ autoDestroy: false, write(chunk, encoding, done) { writes++; done(); } });
+for (const [value, code] of [[null, 'ERR_STREAM_NULL_VALUES'], [undefined, 'ERR_INVALID_ARG_TYPE'],
+    [{}, 'ERR_INVALID_ARG_TYPE'], [42, 'ERR_INVALID_ARG_TYPE'], [new ArrayBuffer(2), 'ERR_INVALID_ARG_TYPE']]) {
+    let caught;
+    try { sink.write(value, () => callbacks++); } catch (error) { caught = error; }
+    check(caught instanceof TypeError && caught.code === code, 'invalid chunk rejected before admission: ' + code);
+}
+let badEncoding;
+try { sink.write('data', 'unsupported-encoding', () => callbacks++); } catch (error) { badEncoding = error; }
+check(badEncoding instanceof TypeError && badEncoding.code === 'ERR_UNKNOWN_ENCODING', 'invalid per-write encoding fails closed');
+let invalidEnd;
+try { sink.end({}, () => callbacks++); } catch (error) { invalidEnd = error; }
+check(invalidEnd?.code === 'ERR_INVALID_ARG_TYPE' && !sink.writableEnded, 'invalid final chunk leaves end unadmitted');
+await tick();
+check(writes === 0 && callbacks === 0 && sink.writableLength === 0 && !sink.destroyed, 'rejected inputs have no hook queue or callback effects');
+const finished = promises.finished(sink);
+sink.end('valid');
+await success(finished, 'sink remains usable after rejected input');
+check(writes === 1 && callbacks === 0 && sink.writableFinished, 'later valid completion cannot revive rejected callbacks');
+
+for (const options of [{ defaultEncoding: 'unsupported-encoding' }, { objectMode: true, defaultEncoding: 'unsupported-encoding' }]) {
+    let caught;
+    try { new Writable(options); } catch (error) { caught = error; }
+    check(caught?.code === 'ERR_UNKNOWN_ENCODING', 'invalid default encoding fails during construction');
+}
+const objectSink = new Writable({ objectMode: true });
+let nullObject;
+try { objectSink.write(null); } catch (error) { nullObject = error; }
+check(nullObject?.code === 'ERR_STREAM_NULL_VALUES' && objectSink.writableLength === 0, 'object mode still rejects the null sentinel');
+objectSink.destroy();
+
+const failure = new Error('synchronous hook failure');
+let endError, endCalls = 0;
+const destroyed = new Writable({ write(chunk, encoding, done) { this.destroy(failure); done(); } });
+destroyed.on('error', () => {});
+destroyed.end('valid', error => { endCalls++; endError = error; });
+await tick();
+check(endCalls === 1 && endError === failure, 'end callback observes synchronous destruction once');
+return checks;
+",
+            13,
+        );
+    }
+
+    #[test]
+    fn pijs_writable_delivers_single_and_corked_writes_to_vector_sinks() {
+        assert_web_stream_fixture(
+            r"
+const { Writable, Duplex, promises } = await import('node:stream');
+const writes = [], completed = [];
+let release;
+const sink = new Writable({ highWaterMark: 2, defaultEncoding: 'hex',
+    writev(entries, done) {
+        writes.push(entries.map(({ chunk, encoding }) => [Array.from(chunk), encoding]));
+        release = done;
+    },
+});
+const observe = id => error => completed.push(error || id);
+sink.write('41', observe('one'));
+check(JSON.stringify(writes) === JSON.stringify([[[[65], 'buffer']]]), 'a vector-only sink receives its first write');
+sink.cork(); sink.cork();
+sink.write('42', observe('two'));
+const bytes = Uint8Array.of(0, 67, 0);
+check(!sink.write(bytes.subarray(1, 2), observe('three')), 'queued bytes apply backpressure');
+release(); await tick();
+sink.uncork();
+check(sink.writableCorked === 1 && writes.length === 1 && sink.writableLength === 2, 'nested cork retains its batch');
+const finished = promises.finished(sink);
+sink.end(observe('end'));
+check(sink.writableCorked === 0 && JSON.stringify(writes[1]) === JSON.stringify([[[66], 'buffer'], [[67], 'buffer']]), 'end flushes pending writes with exact bytes');
+check(completed.join(',') === 'one', 'batch callbacks wait for actual delivery');
+release(); release();
+await success(finished, 'vector sink completion');
+check(completed.join(',') === 'one,two,three,end' && sink.writableLength === 0, 'successful callbacks run once in order');
+
+const obj = {};
+let batch, late;
+class Pending extends Duplex {
+    _writev(entries, done) { batch = entries; late = done; }
+}
+const duplex = new Pending({ objectMode: true });
+const failure = new Error('cancelled batch'), failed = [];
+duplex.on('error', () => {});
+duplex.cork();
+duplex.write(obj, error => failed.push(error));
+duplex.write('text', error => failed.push(error));
+duplex.uncork();
+check(batch.length === 2 && batch[0].chunk === obj && batch[1].chunk === 'text', 'subclass receives object-mode batch by identity');
+duplex.end('queued', error => failed.push(error));
+duplex.destroy(failure);
+late(); await tick();
+check(failed.length === 3 && failed.every(error => error === failure) && !duplex.writableFinished, 'destroy retires active batch and end once');
+
+const individual = [], scalar = new Writable({ write(chunk, enc, done) { individual.push(chunk); done(); } });
+scalar.cork();
+scalar.write('first'); scalar.write('second');
+check(individual.length === 0, 'cork also defers ordinary scalar sinks');
+const scalarFinished = promises.finished(scalar);
+scalar.end('last');
+await success(scalarFinished, 'scalar completion');
+check(individual.join(',') === 'first,second,last', 'ordinary writes flush in order on end');
+
+const refused = new Error('writev failed'), errors = [];
+const broken = new Writable({ decodeStrings: false, writev(entries, done) {
+    check(entries.every(item => typeof item.chunk === 'string'), 'decodeStrings false preserves text');
+    done(refused); done(null);
+} });
+const rejected = promises.finished(broken);
+broken.cork();
+broken.write('a', e => errors.push(e)); broken.write('b', e => errors.push(e));
+broken.end(e => errors.push(e));
+await rejectsWith(rejected, refused, 'batch failure reaches completion observer');
+check(errors.length === 3 && errors.every(e => e === refused), 'batch error reaches each write and end once');
+return checks;
+",
+            13,
+        );
+    }
+
+    #[test]
     fn pijs_writable_error_settles_active_queued_and_end_callbacks_once() {
         futures::executor::block_on(async {
             let clock = Arc::new(DeterministicClock::new(0));
@@ -49340,6 +51674,69 @@ globalThis.__spawn_abort_result = result;
             assert_eq!(result["closes"], json!(1));
             assert_eq!(result["destroyed"], json!(true));
         });
+    }
+
+    #[test]
+    fn pijs_idle_node_adapters_release_failed_web_endpoints() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, promises } = await import('node:stream');
+for (const [Web, Adapter] of [[ReadableStream, Readable], [WritableStream, Writable]]) {
+    for (const alreadyFailed of [false, true]) {
+        const failure = new Error('producer failed');
+        let controller, io = 0;
+        const web = new Web({ start(c) { controller = c; }, pull() { io++; }, write() { io++; } },
+            { highWaterMark: 0 });
+        if (alreadyFailed) controller.error(failure);
+        const node = Adapter.fromWeb(web);
+        const errors = [], closes = [];
+        node.on('error', error => errors.push(error));
+        node.on('close', () => closes.push(web.locked));
+        const outcome = promises.finished(node);
+        if (!alreadyFailed) controller.error(failure);
+        await rejectsWith(outcome, failure, 'finished reports the original Web failure');
+        check(errors.length === 1 && errors[0] === failure, 'one Node error per Web failure');
+        check(closes.length === 1 && !closes[0] && !web.locked, 'lock released before close');
+        check(io === 0, 'terminal observation does not read or write');
+    }
+}
+// A failed destination must tear down even when the source never produces a chunk.
+let controller, cancelled = 0;
+const web = new WritableStream({ start(c) { controller = c; } });
+const source = new Readable({ read() {}, destroy(error, done) { cancelled++; done(error); } });
+const sink = Writable.fromWeb(web);
+const pipe = promises.pipeline(source, sink);
+const failure = new Error('sink disconnected');
+controller.error(failure);
+await rejectsWith(pipe, failure, 'idle pipeline wakes on destination failure');
+check(cancelled === 1 && source.closed && sink.closed && !web.locked, 'both pipeline owners retired');
+
+const closed = new WritableStream();
+await closed.close();
+const premature = Writable.fromWeb(closed);
+const retired = new Promise(resolve => premature.once('close', resolve));
+const result = await settle(promises.finished(premature), 'previously closed destination');
+check(!result.ok && result.error.code === 'ERR_STREAM_PREMATURE_CLOSE', 'unexpected closure is reported');
+await success(retired, 'release previously closed destination');
+check(premature.closed && !closed.locked, 'unexpected closure releases the writer');
+
+// A successful closed promise can precede delivery of the final read or close callback.
+const buffered = new ReadableStream({ start(c) { c.enqueue(Uint8Array.of(42)); c.close(); } });
+const input = Readable.fromWeb(buffered);
+await tick();
+const bytes = [];
+for await (const chunk of input) bytes.push(...chunk);
+check(bytes.join(',') === '42' && !buffered.locked, 'final queued bytes survive successful Web EOF');
+const output = new WritableStream({ write(chunk) { bytes.push(...chunk); } });
+const dest = Writable.fromWeb(output);
+const finish = promises.finished(dest);
+dest.end(Uint8Array.of(43));
+await success(finish, 'owned writer close');
+check(bytes.join(',') === '42,43' && dest.writableFinished && !output.locked, 'owned close succeeds');
+return checks;
+",
+            22,
+        );
     }
 
     #[test]
@@ -51456,16 +53853,16 @@ return checks;
                     globalThis.fsStreamWriteError = { done: false };
                     (async () => {
                         const fs = await import("node:fs");
-                        const stream = fs.createWriteStream("/tmp/write-error.txt");
+                        fs.writeFileSync("/tmp/write-error.txt", "seed");
+                        const stream = fs.createWriteStream("/tmp/write-error.txt", { flags: "r" });
                         const fd = stream.fd;
+                        const fdOpened = typeof fd === "number" && fs.fstatSync(fd).size === 4;
                         stream.on("error", () => {});
 
                         const originalError = await new Promise((resolve) => {
-                          stream.write({
-                            toString() {
-                              throw new Error("injected stream conversion failure");
-                            }
-                          }, "utf8", (err) => resolve(String((err && err.message) || err || "")));
+                          stream.write("payload", "utf8", (err) => {
+                            resolve(String((err && err.message) || err || ""));
+                          });
                         });
 
                         let fdReleased = false;
@@ -51492,6 +53889,7 @@ return checks;
 
                         globalThis.fsStreamWriteError = {
                           done: true,
+                          fdOpened,
                           originalError,
                           fdReleased,
                           destroyError,
@@ -51516,10 +53914,11 @@ return checks;
                 serde_json::json!(true),
                 "write-stream error regression failed: {result}"
             );
+            assert_eq!(result["fdOpened"], serde_json::json!(true));
             assert!(
                 result["originalError"]
                     .as_str()
-                    .is_some_and(|error| error.contains("injected stream conversion failure"))
+                    .is_some_and(|error| error.contains("EBADF"))
             );
             assert_eq!(result["fdReleased"], serde_json::json!(true));
             assert!(
@@ -51842,6 +54241,81 @@ globalThis.fsBulkFd = { done: false };
     }
 
     #[test]
+    fn pijs_file_handle_streams_use_the_owned_descriptor() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
+                .await
+                .expect("create runtime");
+            let script = r#"
+globalThis.handleStreams = {};
+(async () => {
+    const fs = await import("node:fs");
+    const { promises: { pipeline } } = await import("node:stream");
+    const collect = async stream => {
+        const chunks = [];
+        for await (const chunk of stream) chunks.push(chunk);
+        return Buffer.concat(chunks).toString();
+    };
+    const fails = async (fn, expected) => {
+        try { await fn(); return false; }
+        catch (err) { return String(err).includes(expected); }
+    };
+    const owner = fn => __pi_with_extension_async(__pi_test_secret, "ext.stream.owner", fn);
+    const other = fn => __pi_with_extension_async(__pi_test_secret, "ext.stream.other", fn);
+    let source, dest;
+    const result = {};
+    await owner(async () => {
+        fs.writeFileSync("/tmp/input", "abcdef");
+        source = await fs.promises.open("/tmp/input", "r");
+        dest = await fs.promises.open("/tmp/output", "w+");
+        source.fd = dest.fd;
+        // Both factories ignore the public fd, the caller's fd override, and
+        // a path whose coercion would otherwise throw.
+        const decoy = { toString() { throw new Error("coerced path"); } };
+        await pipeline(source.createReadStream({ start: 1, end: 3, fd: dest.fd, autoClose: false }),
+            fs.createWriteStream(decoy, { fd: dest, autoClose: false }));
+        result.written = fs.readFileSync("/tmp/output", "utf8");
+        result.sequential = await collect(fs.createReadStream(decoy, { fd: source, autoClose: false }));
+        result.fake = await fails(() => fs.createReadStream(null, { fd: { fd: dest.fd } }), "FileHandle");
+    });
+    await other(async () => {
+        result.foreignRead = await fails(() => source.createReadStream(), "host read denied");
+        result.foreignWrite = await fails(() => collectWriteError(dest.createWriteStream()), "host write denied");
+    });
+    function collectWriteError(stream) {
+        return new Promise((resolve, reject) => stream.once("error", reject).once("finish", resolve));
+    }
+    await owner(async () => {
+        const output = dest.createWriteStream({ start: 1 });
+        await new Promise((resolve, reject) => output.once("error", reject).end("Z", resolve));
+        result.updated = fs.readFileSync("/tmp/output", "utf8");
+        result.autoClosed = dest.fd === -1 && await fails(() => dest.stat(), "EBADF");
+        await dest.close();
+        await collect(source.createReadStream({ start: 0 }));
+        await source.close();
+        result.closed = await fails(() => fs.createReadStream(null, { fd: source }), "EBADF");
+    });
+    globalThis.handleStreams = result;
+})().catch(err => { globalThis.handleStreams = { error: String(err) }; });
+"#;
+            runtime
+                .eval(&privileged_test_script(&runtime, script))
+                .await
+                .expect("evaluate FileHandle stream operations");
+            drain_until_idle(&runtime, &clock).await;
+            assert_eq!(
+                get_global_json(&runtime, "handleStreams").await,
+                json!({
+                    "written": "bcd", "sequential": "abcdef", "fake": true,
+                    "foreignRead": true, "foreignWrite": true, "updated": "bZd",
+                    "autoClosed": true, "closed": true
+                })
+            );
+        });
+    }
+
+    #[test]
     fn pijs_fs_write_stream_preserves_descriptor_ownership_and_retention() {
         futures::executor::block_on(async {
             let clock = Arc::new(DeterministicClock::new(0));
@@ -51903,12 +54377,11 @@ globalThis.fsWriteOwnership = { done: false };
         result.retainedContent = fs.readFileSync("/tmp/retained-fd", "utf8");
         fs.closeSync(retainedFd);
 
-        const failedFd = fs.openSync("/tmp/failed-retained", "w+");
+        fs.writeFileSync("/tmp/failed-retained", "");
+        const failedFd = fs.openSync("/tmp/failed-retained", "r");
         const failed = fs.createWriteStream(null, { fd: failedFd, autoClose: false });
         failed.on("error", () => {});
-        result.failedError = (await write(failed, {
-            toString() { throw new Error("conversion failure"); }
-        })).includes("conversion failure");
+        result.failedError = (await write(failed, "cannot-write")).includes("EBADF");
         result.failedRetained = fs.fstatSync(failedFd).size === 0;
         result.failedBytes = failed.bytesWritten;
         fs.closeSync(failedFd);
@@ -52490,6 +54963,209 @@ const defer = () => { let resolve, reject; const promise = new Promise((a,b) => 
                 "{result}",
             );
         });
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_accepts_mixed_web_stages_and_preserves_objects() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, pipeline, promises } = await import('node:stream');
+const standalone = await import('node:stream/promises');
+for (let api = 0; api < 3; api++) {
+    const run = stages => api === 0 ? new Promise((resolve, reject) => {
+        const returned = pipeline(...stages, (error, last) => error ? reject(error) : resolve(last));
+        if (returned !== stages[stages.length - 1]) reject(new Error('callback pipeline changed the returned endpoint'));
+    }) : api === 1 ? promises.pipeline(stages) : standalone.pipeline(...stages);
+    const values = [{ value: 1 }, new Uint16Array([257, 514]), new DataView(new ArrayBuffer(3)), new ArrayBuffer(2), undefined];
+    const flushed = { flush: true }, received = [];
+    let closed = false;
+    const source = new ReadableStream({ start(controller) {
+        for (const value of values) controller.enqueue(value);
+        controller.close();
+    } });
+    const transform = new TransformStream({
+        transform(value, controller) { controller.enqueue(value); },
+        flush(controller) { controller.enqueue(flushed); },
+    });
+    const sink = new WritableStream({
+        write(value) { received.push(value); },
+        close() { closed = true; },
+    });
+    const result = await success(run([source, transform, sink]), 'all-Web pipeline ' + api);
+    check(received.length === values.length + 1 && values.every((value, index) => received[index] === value) && received[values.length] === flushed,
+        'Web object identity, undefined and flush survive API ' + api);
+    check(result === sink && closed, 'completion waits for the original Web sink API ' + api);
+    check(!source.locked && !transform.readable.locked && !transform.writable.locked && !sink.locked,
+        'all Web locks are released API ' + api);
+
+    const text = [];
+    const nodeSource = Readable.from(['ab', 'cd']);
+    const webTransform = new TransformStream({
+        transform(value, controller) { controller.enqueue(String(value).toUpperCase()); },
+        flush(controller) { controller.enqueue('!'); },
+    });
+    const nodeSink = new Writable({ write(value, encoding, callback) { text.push(String(value)); callback(); } });
+    const mixed = await success(run([nodeSource, webTransform, nodeSink]), 'mixed pipeline ' + api);
+    check(mixed === nodeSink && text.join('') === 'ABCD!', 'Node/Web transforms preserve ordered output API ' + api);
+    check(nodeSource.readableEnded && nodeSink.writableFinished && !webTransform.readable.locked && !webTransform.writable.locked,
+        'mixed pipeline completes both transform sides API ' + api);
+}
+return checks;
+",
+            15,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_validates_web_roles_and_stops_acquiring_after_abort() {
+        assert_web_stream_fixture(
+            r"
+const { promises } = await import('node:stream');
+let readers = 0, writers = 0;
+const source = new ReadableStream({}, { highWaterMark: 0 });
+const sink = new WritableStream();
+const getReader = source.getReader.bind(source), getWriter = sink.getWriter.bind(sink);
+source.getReader = (...args) => { readers++; return getReader(...args); };
+sink.getWriter = (...args) => { writers++; return getWriter(...args); };
+const invalid = await settle(promises.pipeline(source, new WritableStream(), sink), 'invalid middle role');
+check(!invalid.ok && invalid.error instanceof TypeError, 'a writable-only middle stage is refused');
+check(readers === 0 && writers === 0 && !source.locked && !sink.locked, 'invalid roles acquire no endpoints');
+const held = getWriter();
+const locked = await settle(promises.pipeline(source, sink), 'locked sink');
+check(!locked.ok && locked.error instanceof TypeError, 'a locked endpoint is refused');
+check(readers === 0 && writers === 0 && !source.locked, 'a locked sink does not consume the source');
+held.releaseLock();
+const repeated = new TransformStream();
+const duplicate = await settle(promises.pipeline(source, repeated, repeated, sink), 'reused transform');
+check(!duplicate.ok && duplicate.error instanceof TypeError, 'repeated Web ports are refused');
+check(readers === 0 && writers === 0 && !repeated.readable.locked && !repeated.writable.locked, 'duplicate rejection acquires no locks');
+
+const reason = new Error('stop before acquisition'), stopped = new AbortController();
+stopped.abort(reason);
+const before = await settle(promises.pipeline(source, sink, { signal: stopped.signal }), 'pre-aborted Web pipeline');
+check(!before.ok && before.error.name === 'AbortError' && before.error.cause === reason, 'pre-abort retains the cancellation cause');
+check(readers === 0 && writers === 0 && !source.locked && !sink.locked, 'pre-abort acquires no reader or writer');
+
+let cancelled = 0, written = 0, abortReason;
+const nullSource = new ReadableStream({
+    start(controller) { controller.enqueue(null); controller.enqueue('must not follow null'); },
+    cancel() { cancelled++; },
+});
+const nullSink = new WritableStream({ write() { written++; }, abort(error) { abortReason = error; } });
+const nullResult = await settle(promises.pipeline(nullSource, nullSink), 'null chunk refusal');
+check(!nullResult.ok && nullResult.error.code === 'ERR_STREAM_NULL_VALUES', 'null data fails explicitly instead of becoming EOF');
+check(written === 0 && cancelled === 1 && abortReason === nullResult.error && !nullSource.locked && !nullSink.locked,
+    'null refusal cancels both endpoints and releases their locks');
+
+const during = new AbortController(), duringReason = new Error('stop in getReader');
+let lateWriters = 0, duringCancels = 0, cancellation;
+const duringSource = new ReadableStream({ cancel(error) { duringCancels++; cancellation = error; } }, { highWaterMark: 0 });
+const duringSink = new WritableStream();
+const acquireReader = duringSource.getReader.bind(duringSource), acquireWriter = duringSink.getWriter.bind(duringSink);
+duringSource.getReader = () => { const reader = acquireReader(); during.abort(duringReason); return reader; };
+duringSink.getWriter = () => { lateWriters++; return acquireWriter(); };
+const duringResult = await settle(promises.pipeline(duringSource, duringSink, { signal: during.signal }), 'abort during acquisition');
+check(!duringResult.ok && duringResult.error.name === 'AbortError' && duringResult.error.cause === duringReason, 'synchronous acquisition abort retains its cause');
+check(lateWriters === 0 && duringCancels === 1 && cancellation === duringResult.error && !duringSource.locked && !duringSink.locked,
+    'acquisition abort cleans the owned reader without acquiring later writers');
+
+const setupFailure = new Error('writer acquisition failed'), setupCleanup = defer();
+let setupCancellation, setupOutcome;
+const setupSource = new ReadableStream({
+    cancel(error) { setupCancellation = error; return setupCleanup.promise; },
+}, { highWaterMark: 0 });
+const setupSink = new WritableStream();
+setupSink.getWriter = () => { throw setupFailure; };
+const setup = promises.pipeline(setupSource, setupSink)
+    .then(value => { setupOutcome = { ok: true, value }; }, error => { setupOutcome = { ok: false, error }; });
+await tick(48);
+check(setupCancellation === setupFailure && setupOutcome === undefined && setupSource.locked && !setupSink.locked,
+    'late acquisition failure keeps the earlier reader owned until cancellation settles');
+setupCleanup.resolve();
+await success(setup, 'failed writer acquisition cleanup');
+check(setupOutcome?.ok === false && setupOutcome.error === setupFailure && !setupSource.locked && !setupSink.locked,
+    'late acquisition rejection follows lock release and preserves its original error');
+return checks;
+",
+            14,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_backpressures_web_stages_and_awaits_cancellation() {
+        assert_web_stream_fixture(
+            r"
+const { promises } = await import('node:stream');
+const writeGate = defer(), cancelGate = defer(), abortGate = defer(), started = defer();
+const control = new AbortController(), reason = new Error('cancel a stalled pipeline');
+let pulls = 0, writes = 0, cancels = 0, aborts = 0, sourceError, sinkError, outcome;
+const source = new ReadableStream({
+    pull(controller) { pulls++; controller.enqueue(pulls); },
+    cancel(error) { cancels++; sourceError = error; return cancelGate.promise; },
+}, { highWaterMark: 0 });
+const transform = new TransformStream({ transform(value, controller) { controller.enqueue(value); } });
+const sink = new WritableStream({
+    write() { writes++; started.resolve(); return writeGate.promise; },
+    abort(error) { aborts++; sinkError = error; return abortGate.promise; },
+});
+const work = promises.pipeline(source, transform, sink, { signal: control.signal })
+    .then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+await success(started.promise, 'first downstream write');
+await tick(512);
+const stalledPulls = pulls;
+await tick(512);
+check(writes === 1 && pulls === stalledPulls && pulls <= 64, 'a stalled Web sink stops upstream pulling with bounded queues');
+check(outcome === undefined && source.locked && sink.locked, 'an active pipeline retains endpoint ownership');
+
+control.abort(reason);
+writeGate.resolve();
+await tick(96);
+check(cancels === 1 && aborts === 1 && sourceError === sinkError && sourceError?.cause === reason && outcome === undefined,
+    'cancellation reaches both endpoints and waits for asynchronous cleanup');
+cancelGate.resolve();
+await tick(48);
+check(outcome === undefined, 'one completed cleanup cannot acknowledge the other endpoint');
+abortGate.resolve();
+await success(work, 'cancelled pipeline cleanup');
+check(outcome?.ok === false && outcome.error === sourceError && outcome.error.name === 'AbortError', 'cleanup retains the originating abort error');
+check(!source.locked && !transform.readable.locked && !transform.writable.locked && !sink.locked,
+    'rejection follows release of every reader and writer');
+return checks;
+",
+            6,
+        );
+    }
+
+    #[test]
+    fn pijs_readable_from_web_preserves_paused_object_chunks_without_inspection() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, promises } = await import('node:stream');
+const opaque = {};
+Object.defineProperty(opaque, 'length', { get() { throw new Error('object length must not be read'); } });
+Object.defineProperty(opaque, 'byteLength', { get() { throw new Error('object byte length must not be read'); } });
+for (const value of [undefined, opaque, new DataView(new ArrayBuffer(3))]) {
+    let controller;
+    const web = new ReadableStream({ start(value) { controller = value; } }, { highWaterMark: 0 });
+    const node = Readable.fromWeb(web, { objectMode: true, highWaterMark: 1 });
+    const received = [];
+    node.on('data', value => { received.push(value); });
+    const finished = promises.finished(node);
+    await tick();
+    node.pause();
+    controller.enqueue(value);
+    await tick();
+    check(!node.destroyed && node.readableLength === 1 && received.length === 0,
+        'a read completing after pause buffers one untouched object');
+    node.resume();
+    controller.close();
+    await success(finished, 'paused object adapter');
+    check(received.length === 1 && received[0] === value && !web.locked, 'resume delivers the original value and releases the reader');
+}
+return checks;
+",
+            6,
+        );
     }
 
     #[test]

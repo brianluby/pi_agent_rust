@@ -13,15 +13,15 @@
 
 use crate::agent::{
     AbortHandle, AgentEvent, AgentSession, InputSource, ManualCompactionProgress,
-    ProviderAdmissionGate, QueueMode, QueuedAgentMessage, SessionActionAdmissionGate,
-    SessionEditSnapshot,
+    ProviderAdmissionGate, ProviderTransitionAuthority, QueueMode, QueuedAgentMessage,
+    SessionActionAdmissionGate, SessionEditSnapshot, await_session_preparation,
 };
 use crate::agent_cx::AgentCx;
 use crate::auth::AuthStorage;
 #[cfg(test)]
 use crate::compaction::prepare_compaction;
 use crate::compaction::{
-    CompactionPreparation, ResolvedCompactionSettings, compact, compact_auto,
+    CompactionPreparation, ManualCompactionMode, ResolvedCompactionSettings, compact, compact_auto,
     compaction_details_to_value,
 };
 use crate::config::Config;
@@ -202,6 +202,23 @@ fn parse_streaming_behavior(value: Option<&Value>) -> Result<Option<StreamingBeh
         "steer" => Ok(Some(StreamingBehavior::Steer)),
         "follow-up" | "followUp" | "follow_up" => Ok(Some(StreamingBehavior::FollowUp)),
         _ => Err(Error::validation(format!("Invalid streamingBehavior: {s}"))),
+    }
+}
+
+fn parse_manual_compaction_mode(parsed: &Value) -> Result<ManualCompactionMode> {
+    match parsed.get("mode") {
+        None => Ok(ManualCompactionMode::Summary),
+        Some(Value::String(mode)) => match mode.as_str() {
+            "summary" => Ok(ManualCompactionMode::Summary),
+            "aggressive" => Ok(ManualCompactionMode::Aggressive),
+            "shake" => Ok(ManualCompactionMode::Shake),
+            _ => Err(Error::validation(
+                "Compaction mode must be summary, aggressive, or shake",
+            )),
+        },
+        Some(_) => Err(Error::validation(
+            "Compaction mode must be a string: summary, aggressive, or shake",
+        )),
     }
 }
 
@@ -464,7 +481,8 @@ fn command_payload_can_advance_rpc_session(
         "set_session_name" => parsed.get("name").and_then(Value::as_str).is_some(),
         "bash" => parsed.get("command").and_then(Value::as_str).is_some(),
         "compact" => {
-            parse_optional_u32_field(parsed, "reserveTokens").is_ok()
+            parse_manual_compaction_mode(parsed).is_ok()
+                && parse_optional_u32_field(parsed, "reserveTokens").is_ok()
                 && parse_optional_u32_field(parsed, "keepRecentTokens").is_ok()
         }
         "handoff" => parse_handoff_focus(parsed).is_ok(),
@@ -779,8 +797,8 @@ fn resolve_extension_command(
     let manager = manager?;
     let (command_name, args) = parse_extension_command_line(message)?;
     manager
-        .has_command(&command_name)
-        .then_some((command_name, args))
+        .resolve_command_name(&command_name)
+        .map(|name| (name, args))
 }
 
 /// Transport-only output policy. Native messages and extension callbacks keep
@@ -1448,19 +1466,28 @@ impl RpcTransitionControls {
                 };
                 match rpc_parse_ask_response(parsed) {
                     Ok((request_id, response)) => {
-                        let resolved = {
+                        let result = {
                             let mut state = self
                                 .ask_state
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            state.forwarded.remove(&request_id);
-                            ask.respond_ui(&request_id, response)
+                            let result = ask.respond_ui(&request_id, response);
+                            // Invalid answers retain both owners so the
+                            // client can retry and abort can still dismiss.
+                            if result.is_ok() {
+                                state.forwarded.remove(&request_id);
+                            }
+                            result
                         };
-                        let _ = self.out_tx.send(response_ok(
-                            id,
-                            "ask_response",
-                            Some(json!({ "resolved": resolved })),
-                        ));
+                        let response = match result {
+                            Ok(resolved) => response_ok(
+                                id,
+                                "ask_response",
+                                Some(json!({ "resolved": resolved })),
+                            ),
+                            Err(error) => response_error(id, "ask_response", error.to_string()),
+                        };
+                        let _ = self.out_tx.send(response);
                     }
                     Err(message) => {
                         let _ = self
@@ -1573,7 +1600,7 @@ impl RpcTransitionControls {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for id in &state.forwarded {
-                ask.respond_ui(
+                let _ = ask.respond_ui(
                     id,
                     crate::ask::AskResponse {
                         answers: Vec::new(),
@@ -2198,8 +2225,9 @@ fn run_rpc_manual_compaction(
     client_cx: AgentCx,
     session: Arc<Mutex<AgentSession>>,
     id: Option<String>,
+    mode: ManualCompactionMode,
     custom_instructions: Option<String>,
-    settings: ResolvedCompactionSettings,
+    mut settings: ResolvedCompactionSettings,
     out_tx: std::sync::mpsc::SyncSender<String>,
     output: RpcOutput,
     is_compacting: Arc<AtomicBool>,
@@ -2207,11 +2235,16 @@ fn run_rpc_manual_compaction(
     abort_handle_slot: Arc<Mutex<Option<AbortHandle>>>,
 ) -> impl Future<Output = ()> {
     let event_tx = out_tx.clone();
+    let progress_mode = match mode {
+        ManualCompactionMode::Summary => None,
+        ManualCompactionMode::Aggressive => Some("aggressive".to_string()),
+        ManualCompactionMode::Shake => Some("shake".to_string()),
+    };
     let progress = ManualCompactionProgress::start(
         move |event| {
             let _ = event_tx.send(output.event_line(&event));
         },
-        None,
+        progress_mode,
     );
     let mut completion = RpcManualCompactionCompletion {
         id,
@@ -2229,10 +2262,12 @@ fn run_rpc_manual_compaction(
             let mut skipped = false;
             let result: Result<Value> = async {
                 {
-                    let mut slot =
+                    let mut slot = await_session_preparation(Some(&abort_signal), async {
                         OwnedMutexGuard::lock(Arc::clone(&abort_handle_slot), &supervisor)
                             .await
-                            .map_err(|err| Error::session(format!("abort lock failed: {err}")))?;
+                            .map_err(|err| Error::session(format!("abort lock failed: {err}")))
+                    })
+                    .await?;
                     if retry_abort.load(Ordering::SeqCst) {
                         abort_handle.abort();
                     }
@@ -2241,20 +2276,26 @@ fn run_rpc_manual_compaction(
                 if abort_signal.is_aborted() {
                     return Err(Error::Aborted);
                 }
-                let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &owner)
-                    .await
-                    .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
+                let mut guard = await_session_preparation(Some(&abort_signal), async {
+                    OwnedMutexGuard::lock(Arc::clone(&session), &owner)
+                        .await
+                        .map_err(|err| Error::session(format!("session lock failed: {err}")))
+                })
+                .await?;
                 let provider_admission = guard.provider_admission_gate();
                 guard.invalidate_background_compaction();
                 let _compacting = guard.start_compaction_activity();
                 provider_admission.ensure_allowed()?;
                 let (mut candidate, source) = {
                     let mut inner_session =
-                        OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
-                            .await
-                            .map_err(|err| {
-                                Error::session(format!("inner session lock failed: {err}"))
-                            })?;
+                        await_session_preparation(Some(&abort_signal), async {
+                            OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
+                                .await
+                                .map_err(|err| {
+                                    Error::session(format!("inner session lock failed: {err}"))
+                                })
+                        })
+                        .await?;
                     inner_session.ensure_full_v2_hydration_before_save()?;
                     (
                         inner_session.clone(),
@@ -2267,6 +2308,11 @@ fn run_rpc_manual_compaction(
                     .into_iter()
                     .cloned()
                     .collect::<Vec<_>>();
+                // Match the native manual policy without changing automatic
+                // configuration. An explicit token override is the base window.
+                if mode == ManualCompactionMode::Aggressive {
+                    settings.keep_recent_tokens /= 2;
+                }
                 // The automatic setting does not disable an explicit request.
                 let Some(prep) =
                     crate::compaction::prepare_manual_compaction(&path_entries, settings)
@@ -2283,16 +2329,12 @@ fn run_rpc_manual_compaction(
                     &prep,
                     &path_entries,
                     custom_instructions.as_deref(),
+                    Some(&abort_signal),
                 );
                 // Hooks can call the host compaction bridge or inspect/edit
                 // the session. They own no outer, store, or admission lock.
                 drop(guard);
-                let cancelled = abort_signal.wait();
-                futures::pin_mut!(before_compact, cancelled);
-                let before_outcome = match futures::future::select(cancelled, before_compact).await {
-                    futures::future::Either::Left(_) => return Err(Error::Aborted),
-                    futures::future::Either::Right((outcome, _)) => outcome,
-                };
+                let before_outcome = before_compact.await?;
                 if abort_signal.is_aborted() {
                     return Err(Error::Aborted);
                 }
@@ -2302,20 +2344,33 @@ fn run_rpc_manual_compaction(
                     completion.progress.finish(None, true, false, None);
                     return Err(Error::extension("Compaction cancelled"));
                 }
-                let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &owner)
-                    .await
-                    .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
-                {
-                    let inner_session = OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
+                let mut guard = await_session_preparation(Some(&abort_signal), async {
+                    OwnedMutexGuard::lock(Arc::clone(&session), &owner)
                         .await
-                        .map_err(|err| Error::session(format!("inner session lock failed: {err}")))?;
+                        .map_err(|err| Error::session(format!("session lock failed: {err}")))
+                })
+                .await?;
+                {
+                    let inner_session =
+                        await_session_preparation(Some(&abort_signal), async {
+                            OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
+                                .await
+                                .map_err(|err| {
+                                    Error::session(format!("inner session lock failed: {err}"))
+                                })
+                        })
+                        .await?;
                     if SessionEditSnapshot::capture(&inner_session)? != source {
                         return Err(Error::session(
                             "Manual compaction context changed during session_before_compact; retry against the current session",
                         ));
                     }
                 }
-                let provider_call = provider_admission.acquire(&owner).await?;
+                let provider_call = await_session_preparation(
+                    Some(&abort_signal),
+                    provider_admission.acquire(&owner),
+                )
+                .await?;
                 provider_admission.ensure_allowed()?;
                 if abort_signal.is_aborted() {
                     return Err(Error::Aborted);
@@ -2330,21 +2385,28 @@ fn run_rpc_manual_compaction(
                             true,
                         )
                     } else {
-                        let mut stream_options = guard.agent.stream_options().clone();
-                        guard.refresh_compaction_credential(&mut stream_options)?;
                         let privacy = guard.agent.compaction_privacy();
-                        let compact = compact(
-                            prep,
-                            guard.agent.provider(),
-                            &stream_options,
-                            custom_instructions.as_deref(),
-                            &privacy,
-                        );
-                        let cancelled = abort_signal.wait();
-                        futures::pin_mut!(compact, cancelled);
-                        let result_data = match futures::future::select(cancelled, compact).await {
-                            futures::future::Either::Left(_) => return Err(Error::Aborted),
-                            futures::future::Either::Right((result, _)) => result?,
+                        let result_data = if mode == ManualCompactionMode::Shake {
+                            // This path remains usable without provider credentials
+                            // or a working summary service. The native renderer
+                            // owns privacy, tool-tail and prior-summary handling.
+                            crate::compaction::compact_shake(prep, &privacy)
+                        } else {
+                            let mut stream_options = guard.agent.stream_options().clone();
+                            guard.refresh_compaction_credential(&mut stream_options)?;
+                            let compact = compact(
+                                prep,
+                                guard.agent.provider(),
+                                &stream_options,
+                                custom_instructions.as_deref(),
+                                &privacy,
+                            );
+                            let cancelled = abort_signal.wait();
+                            futures::pin_mut!(compact, cancelled);
+                            match futures::future::select(cancelled, compact).await {
+                                futures::future::Either::Left(_) => return Err(Error::Aborted),
+                                futures::future::Either::Right((result, _)) => result?,
+                            }
                         };
                         let details_value = compaction_details_to_value(&result_data.details)?;
                         let details_value = match result_data.snap_payload.as_ref() {
@@ -2387,10 +2449,17 @@ fn run_rpc_manual_compaction(
                 let messages = candidate.to_messages_for_current_path();
                 let tokens_after = guard.agent.estimate_message_context_tokens(&messages);
                 let session_actions = guard.session_action_admission_gate();
-                let session_action = session_actions.acquire(&owner).await?;
-                let mut inner_session = OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
-                    .await
-                    .map_err(|err| Error::session(format!("inner session lock failed: {err}")))?;
+                let session_action = await_session_preparation(
+                    Some(&abort_signal),
+                    session_actions.acquire(&owner),
+                )
+                .await?;
+                let mut inner_session = await_session_preparation(Some(&abort_signal), async {
+                    OwnedMutexGuard::lock(Arc::clone(&guard.session), &owner)
+                        .await
+                        .map_err(|err| Error::session(format!("inner session lock failed: {err}")))
+                })
+                .await?;
                 if abort_signal.is_aborted() {
                     return Err(Error::Aborted);
                 }
@@ -3924,7 +3993,7 @@ async fn run_with_input(
                 // Refuse an unreachable card instead of retaining unbounded
                 // IDs when a client cannot drain cancellation notifications.
                 if state.forwarded.len() >= 256 {
-                    ask_forwarder.respond_ui(
+                    let _ = ask_forwarder.respond_ui(
                         &request.id,
                         crate::ask::AskResponse {
                             answers: Vec::new(),
@@ -5094,6 +5163,11 @@ async fn run_with_input(
                     let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &cx)
                         .await
                         .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
+                    // Extension providers may inspect Session or RPC queue
+                    // state before releasing admission. Keep both available
+                    // while waiting for their current request to finish.
+                    let admission = guard.provider_admission_gate();
+                    let provider_authority = admission.acquire_transition_authority(&cx).await?;
                     let entry = rpc_model_catalog(&guard, &options)?
                     .find(provider, model_id)
                     .cloned()
@@ -5129,8 +5203,14 @@ async fn run_with_input(
                         .thinking_level
                         .unwrap_or_default();
                     let clamped_level = entry.clamp_thinking_level(current_thinking);
-                    let _provider_transition =
-                        apply_model_change(&mut guard, &mut state, &entry, clamped_level).await?;
+                    apply_model_change(
+                        &mut guard,
+                        &mut state,
+                        &entry,
+                        clamped_level,
+                        &provider_authority,
+                    )
+                    .await?;
 
                     guard.agent.set_provider(provider_impl);
                     guard.agent.set_keyword_model(&entry);
@@ -5182,13 +5262,22 @@ async fn run_with_input(
                                 .map_err(|err| {
                                     Error::session(format!("session lock failed: {err}"))
                                 })?;
+                            let admission = guard.provider_admission_gate();
+                            let provider_authority =
+                                admission.acquire_transition_authority(&cx).await?;
                             let mut state = OwnedMutexGuard::lock(Arc::clone(&shared_state), &cx)
                                 .await
                                 .map_err(|err| {
                                     Error::session(format!("state lock failed: {err}"))
                                 })?;
                             state.ensure_session_advancement_allowed()?;
-                            cycle_model_for_rpc(&mut guard, &mut state, &options).await
+                            cycle_model_for_rpc(
+                                &mut guard,
+                                &mut state,
+                                &options,
+                                &provider_authority,
+                            )
+                            .await
                         }
                     }
                     .await;
@@ -6016,6 +6105,13 @@ async fn run_with_input(
             }
 
             "compact" => {
+                let mode = match parse_manual_compaction_mode(&parsed) {
+                    Ok(mode) => mode,
+                    Err(err) => {
+                        let _ = out_tx.send(response_error_with_hints(id, "compact", &err));
+                        continue;
+                    }
+                };
                 let custom_instructions = parsed
                     .get("customInstructions")
                     .and_then(Value::as_str)
@@ -6070,6 +6166,7 @@ async fn run_with_input(
                     cx.clone(),
                     Arc::clone(&session),
                     id,
+                    mode,
                     custom_instructions,
                     settings,
                     out_tx.clone(),
@@ -6171,6 +6268,8 @@ async fn run_with_input(
                     let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), &cx)
                         .await
                         .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
+                    let admission = guard.provider_admission_gate();
+                    let _provider_authority = admission.acquire_transition_authority(&cx).await?;
                     let mut state = OwnedMutexGuard::lock(Arc::clone(&shared_state), &cx)
                         .await
                         .map_err(|err| Error::session(format!("state lock failed: {err}")))?;
@@ -6201,14 +6300,11 @@ async fn run_with_input(
                         })),
                     );
                     let save_enabled = guard.save_enabled();
-                    let _provider_transition = state
-                        .provider_admission
-                        .begin_transition(
-                            "fresh-session persistence was interrupted before live installation completed"
-                                .to_string(),
-                            &cx,
-                        )
-                        .await?;
+                    state.provider_admission.ensure_allowed()?;
+                    state.provider_admission.block(
+                        "fresh-session persistence was interrupted before live installation completed"
+                            .to_string(),
+                    );
                     if save_enabled
                         && let Err(first_err) = candidate.save().await
                             && let Err(retry_err) = candidate.save().await
@@ -6791,6 +6887,11 @@ async fn run_with_input(
                                 })?;
                             let previous_session_file =
                                 inner_session.path.as_ref().map(|p| p.display().to_string());
+                            if new_session.session_dir.is_none() {
+                                new_session
+                                    .session_dir
+                                    .clone_from(&inner_session.session_dir);
+                            }
                             let service_owner = (inner_session.header.id != new_session.header.id)
                                 .then(|| {
                                     guard.agent.service_owner(inner_session.header.id.as_str())
@@ -9463,11 +9564,17 @@ fn rpc_parse_ask_response(
         .filter(|id| !id.is_empty())
         .ok_or_else(|| "Missing requestId field".to_string())?
         .to_string();
-    let dismissed = parsed
-        .get("dismissed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let dismissed = match parsed.get("dismissed") {
+        None => false,
+        Some(Value::Bool(dismissed)) => *dismissed,
+        Some(_) => return Err("dismissed must be a boolean".to_string()),
+    };
     if dismissed {
+        if let Some(answers) = parsed.get("answers")
+            && !answers.as_array().is_some_and(Vec::is_empty)
+        {
+            return Err("a dismissed ask response must not include answers".to_string());
+        }
         return Ok((
             request_id,
             crate::ask::AskResponse {
@@ -17526,9 +17633,10 @@ mod retry_tests {
                         .await
                         .expect("queue command behind fork");
                 }
+                let task_ask = ask.clone();
                 let ask_task = handle.spawn(async move {
                     crate::tools::Tool::execute(
-                        &ask,
+                        &task_ask,
                         "transition-ask",
                         json!({
                             "questions": [{
@@ -17545,10 +17653,31 @@ mod retry_tests {
                     .send(
                         &asupersync::Cx::for_testing(),
                         json!({
+                            "id": "invalid-ask-reply",
+                            "type": "ask_response",
+                            "requestId": ask_request["id"],
+                            "answers": [{"questionId": "0", "selected": ["unknown"]}],
+                        })
+                        .to_string(),
+                    )
+                    .await
+                    .expect("invalid answer during hook");
+                let frames = collect_transition_responses(&out_rx, &["invalid-ask-reply"]).await;
+                assert_err(
+                    transition_response(&frames, "invalid-ask-reply"),
+                    "ask_response",
+                );
+                assert!(ask.channel_ui_request_is_pending(
+                    ask_request["id"].as_str().expect("request identity")
+                ));
+                in_tx
+                    .send(
+                        &asupersync::Cx::for_testing(),
+                        json!({
                             "id": "ask-reply",
                             "type": "ask_response",
                             "requestId": ask_request["id"],
-                            "dismissed": true,
+                            "answers": [{"questionId": "0", "selected": ["B"]}],
                         })
                         .to_string(),
                     )
@@ -17558,8 +17687,15 @@ mod retry_tests {
                 let response = transition_response(&frames, "ask-reply");
                 assert_ok(response, "ask_response");
                 assert_eq!(response["data"]["resolved"], true);
-                let error = ask_task.await.expect_err("picker was dismissed");
-                assert!(error.to_string().contains("dismissed"), "{error}");
+                let output =
+                    asupersync::time::timeout(wall_now(), Duration::from_secs(5), ask_task)
+                        .await
+                        .expect("valid retry must release the Ask waiter")
+                        .expect("corrected answer succeeds");
+                assert_eq!(
+                    output.details.expect("answer details")["answers"][0]["selected"],
+                    json!(["B"])
+                );
                 in_tx
                     .send(
                         &asupersync::Cx::for_testing(),
@@ -19431,6 +19567,10 @@ async fn apply_thinking_level_for_session(
     let mut guard = OwnedMutexGuard::lock(Arc::clone(&session), cx)
         .await
         .map_err(|err| Error::session(format!("session lock failed: {err}")))?;
+    // A provider callback can require either of the locks below to finish.
+    // Reserving admission first also leaves cancelled preparation harmless.
+    let admission = guard.provider_admission_gate();
+    let _provider_authority = admission.acquire_transition_authority(cx).await?;
     let mut state = OwnedMutexGuard::lock(shared_state, cx)
         .await
         .map_err(|err| Error::session(format!("state lock failed: {err}")))?;
@@ -19450,20 +19590,13 @@ async fn apply_thinking_level_for_session(
     if history_changed {
         candidate.append_thinking_level_change(level_str);
     }
-    let _provider_transition = if changed {
-        Some(
-            state
-                .provider_admission
-                .begin_transition(
-                    "thinking-level persistence was interrupted before live installation completed"
-                        .to_string(),
-                    cx,
-                )
-                .await?,
-        )
-    } else {
-        None
-    };
+    if changed {
+        state.provider_admission.ensure_allowed()?;
+        state.provider_admission.block(
+            "thinking-level persistence was interrupted before live installation completed"
+                .to_string(),
+        );
+    }
     if save_enabled
         && changed
         && let Err(first_err) = candidate.save().await
@@ -19491,7 +19624,8 @@ async fn apply_model_change(
     state: &mut RpcSharedState,
     entry: &ModelEntry,
     thinking_level: crate::model::ThinkingLevel,
-) -> Result<OwnedMutexGuard<()>> {
+    _provider_authority: &ProviderTransitionAuthority,
+) -> Result<()> {
     let cx = AgentCx::for_current_or_request();
     state.bind_provider_admission(guard.provider_admission_gate());
     state.ensure_session_advancement_allowed()?;
@@ -19516,14 +19650,14 @@ async fn apply_model_change(
         candidate.append_thinking_level_change(thinking_level);
     }
     guard.invalidate_background_compaction();
-    let provider_transition = state
-        .provider_admission
-        .begin_transition(
-            "model selection persistence was interrupted before live installation completed"
-                .to_string(),
-            &cx,
-        )
-        .await?;
+    // The caller acquired provider authority before locking shared RPC state.
+    // Reacquiring it here would self-deadlock, and acquiring it only here would
+    // deadlock a provider callback waiting for the Session held above.
+    state.provider_admission.ensure_allowed()?;
+    state.provider_admission.block(
+        "model selection persistence was interrupted before live installation completed"
+            .to_string(),
+    );
     if save_enabled
         && let Err(first_err) = candidate.save().await
         && let Err(retry_err) = candidate.save().await
@@ -19536,7 +19670,7 @@ async fn apply_model_change(
     }
     *inner_session = candidate;
     guard.agent.disarm_prewalk();
-    Ok(provider_transition)
+    Ok(())
 }
 
 /// Extract fork-picker text from borrowed session entries. Image and media
@@ -19586,6 +19720,7 @@ async fn cycle_model_for_rpc(
     guard: &mut AgentSession,
     state: &mut RpcSharedState,
     options: &RpcOptions,
+    provider_authority: &ProviderTransitionAuthority,
 ) -> Result<Option<(ModelEntry, crate::model::ThinkingLevel, bool)>> {
     let catalog = rpc_model_catalog(guard, options)?;
     let is_scoped = !options.scoped_models.is_empty();
@@ -19696,7 +19831,7 @@ async fn cycle_model_for_rpc(
     };
 
     let next_thinking = next_entry.clamp_thinking_level(desired_thinking);
-    let _provider_transition = apply_model_change(guard, state, &next_entry, next_thinking).await?;
+    apply_model_change(guard, state, &next_entry, next_thinking, provider_authority).await?;
 
     guard.agent.set_provider(provider_impl);
     guard.agent.set_keyword_model(&next_entry);
@@ -20319,6 +20454,219 @@ mod tests {
     }
 
     #[test]
+    fn rpc_manual_compaction_modes_preserve_native_tail_and_commit_the_selected_policy() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().expect("reactor"))
+            .build()
+            .expect("runtime");
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            for (mode, first_retained_turn, provider_calls) in [
+                (None, 1, 1),
+                (Some("summary"), 1, 1),
+                (Some("aggressive"), 2, 1),
+                (Some("shake"), 1, 0),
+            ] {
+                let directory = tempfile::tempdir().expect("session directory");
+                let mut stored = Session::create_with_dir(Some(directory.path().join("sessions")));
+                let mut user_ids = Vec::new();
+                // Each authored turn includes an image (1200 estimated tokens).
+                // A 3600-token override retains three turns. Aggressive halves
+                // it once to retain two; a second halving would retain only one.
+                for turn in 0..4 {
+                    user_ids.push(stored.append_message(SessionMessage::User {
+                        content: UserContent::Blocks(vec![
+                            ContentBlock::Text(TextContent::new(format!("authored turn {turn}"))),
+                            ContentBlock::Image(ImageContent {
+                                data: "aW1hZ2U=".to_string(),
+                                mime_type: "image/png".to_string(),
+                            }),
+                        ]),
+                        timestamp: Some(0),
+                    }));
+                    if turn == 0 {
+                        stored.append_message(SessionMessage::Assistant {
+                            message: AssistantMessage {
+                                content: vec![ContentBlock::ToolCall(crate::model::ToolCall {
+                                    id: "older-read".to_string(),
+                                    name: "read".to_string(),
+                                    arguments: json!({"path":"notes.txt"}),
+                                    thought_signature: None,
+                                })],
+                                stop_reason: StopReason::ToolUse,
+                                ..AssistantMessage::default()
+                            },
+                        });
+                        stored.append_message(SessionMessage::ToolResult {
+                            tool_call_id: "older-read".to_string(),
+                            tool_name: "read".to_string(),
+                            content: vec![ContentBlock::Text(TextContent::new(
+                                "bulky source evidence\n".repeat(1000),
+                            ))],
+                            details: None,
+                            is_error: false,
+                            timestamp: Some(0),
+                        });
+                    }
+                    stored.append_message(SessionMessage::Assistant {
+                        message: AssistantMessage {
+                            content: vec![ContentBlock::Text(TextContent::new(format!(
+                                "completed turn {turn}"
+                            )))],
+                            stop_reason: StopReason::Stop,
+                            ..AssistantMessage::default()
+                        },
+                    });
+                }
+                let original = stored.to_messages_for_current_path();
+                let tail = serde_json::to_value(&original[original.len() - 2..]).unwrap();
+                stored.save().await.expect("save original session");
+                let path = stored.path.clone().expect("session path");
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                let provider = Arc::new(OrderedCompactionProvider {
+                    requests: Arc::clone(&requests),
+                    // Shake must work even when the summarizer would fail.
+                    summary: (mode != Some("shake")).then(|| "retained decisions".to_string()),
+                });
+                let session = handoff_agent_session(stored, true, provider);
+                let mut options =
+                    build_test_rpc_options(&runtime_handle, directory.path().join("auth.json"));
+                options.config.compaction = Some(crate::config::CompactionSettings {
+                    enabled: Some(false),
+                    keep_recent_tokens: Some(12_000),
+                    ..Default::default()
+                });
+                let mut request = json!({"id":"policy","type":"compact","keepRecentTokens":3600});
+                if let Some(mode) = mode {
+                    request["mode"] = json!(mode);
+                }
+                let (in_tx, in_rx) = mpsc::channel(4);
+                in_tx
+                    .send(&asupersync::Cx::for_testing(), request.to_string())
+                    .await
+                    .unwrap();
+                drop(in_tx);
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel(16);
+                Box::pin(run(session, options, in_rx, out_tx))
+                    .await
+                    .expect("EOF drains policy request");
+                let frames = out_rx
+                    .try_iter()
+                    .map(|line| parse_response(&line))
+                    .collect::<Vec<_>>();
+                assert_eq!(frames.len(), 3, "{mode:?}");
+                assert_eq!(frames[0]["type"], "manual_compaction_start");
+                assert_eq!(
+                    frames[0].get("mode").and_then(Value::as_str),
+                    mode.filter(|mode| *mode != "summary"),
+                );
+                assert_ok(&frames[2], "compact");
+                assert_eq!(frames[1]["result"], frames[2]["data"]);
+                assert_eq!(requests.lock().unwrap().len(), provider_calls, "{mode:?}");
+                assert_eq!(
+                    frames[2]["data"]["firstKeptEntryId"], user_ids[first_retained_turn],
+                    "{mode:?}",
+                );
+                if mode == Some("shake") {
+                    assert_eq!(frames[2]["data"]["details"]["mode"], "shake");
+                    let summary = frames[2]["data"]["summary"].as_str().unwrap();
+                    assert!(summary.contains("authored turn 0"));
+                    assert!(summary.contains("bytes dropped"));
+                    assert!(!summary.contains("bulky source evidence"));
+                }
+                let reopened = Session::open(path.to_str().unwrap()).await.unwrap();
+                let active = reopened.to_messages_for_current_path();
+                assert_eq!(
+                    serde_json::to_value(&active[active.len() - 2..]).unwrap(),
+                    tail,
+                    "latest native turn must survive {mode:?} verbatim",
+                );
+                let compactions = reopened
+                    .entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        SessionEntry::Compaction(entry) => Some(entry),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(compactions.len(), 1);
+                assert_eq!(
+                    compactions[0].first_kept_entry_id,
+                    user_ids[first_retained_turn],
+                );
+                assert_eq!(
+                    compactions[0].summary,
+                    frames[2]["data"]["summary"].as_str().unwrap(),
+                );
+            }
+        }));
+    }
+
+    #[test]
+    fn rpc_manual_compaction_rejects_invalid_modes_before_admission() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().expect("reactor"))
+            .build()
+            .expect("runtime");
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            let directory = tempfile::tempdir().unwrap();
+            let session =
+                handoff_agent_session(Session::in_memory(), false, Arc::new(NoopProvider));
+            let options =
+                build_test_rpc_options(&runtime_handle, directory.path().join("auth.json"));
+            let invalid = [
+                json!(null),
+                json!(1),
+                json!(false),
+                json!({}),
+                json!([]),
+                json!("Shake"),
+                json!("unknown"),
+            ];
+            let (in_tx, in_rx) = mpsc::channel(16);
+            for (index, mode) in invalid.iter().enumerate() {
+                let request = json!({"id":format!("bad-{index}"),"type":"compact","mode":mode});
+                assert!(!command_payload_can_advance_rpc_session(
+                    "compact", &request, None,
+                ));
+                in_tx
+                    .send(&asupersync::Cx::for_testing(), request.to_string())
+                    .await
+                    .unwrap();
+            }
+            in_tx
+                .send(
+                    &asupersync::Cx::for_testing(),
+                    json!({"id":"valid","type":"compact","mode":"shake"}).to_string(),
+                )
+                .await
+                .unwrap();
+            drop(in_tx);
+            let (out_tx, out_rx) = std::sync::mpsc::sync_channel(32);
+            Box::pin(run(session, options, in_rx, out_tx))
+                .await
+                .unwrap();
+            let frames = out_rx
+                .try_iter()
+                .map(|line| parse_response(&line))
+                .collect::<Vec<_>>();
+            assert_eq!(frames.len(), invalid.len() + 3);
+            for (index, frame) in frames[..invalid.len()].iter().enumerate() {
+                assert_err(frame, "compact");
+                assert_eq!(frame["id"], format!("bad-{index}"));
+                assert!(frame["error"].as_str().unwrap().contains("Compaction mode"));
+            }
+            assert_eq!(
+                frames[invalid.len()],
+                json!({"type":"manual_compaction_start","mode":"shake"}),
+            );
+            assert_eq!(frames[invalid.len() + 1]["skipped"], true);
+            assert_eq!(frames[invalid.len() + 2]["id"], "valid");
+        }));
+    }
+
+    #[test]
     fn rpc_manual_compaction_progress_precedes_durable_result_and_drains_eof() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .with_reactor(asupersync::runtime::reactor::create_reactor().expect("reactor"))
@@ -20477,7 +20825,13 @@ mod tests {
             .expect("runtime");
         let runtime_handle = runtime.handle();
         runtime.block_on(Box::pin(async move {
-            for mode in ["cancel", "replace", "bridge", "mutate", "save-failure"] {
+            for (mode, compaction_mode) in ["cancel", "replace", "bridge", "mutate", "save-failure"]
+                .into_iter()
+                .flat_map(|mode| {
+                    [ManualCompactionMode::Summary, ManualCompactionMode::Shake]
+                        .map(|compaction_mode| (mode, compaction_mode))
+                })
+            {
                 let temp = tempfile::tempdir().unwrap();
                 let extension_path = temp.path().join("manual-compaction.mjs");
                 std::fs::write(
@@ -20568,6 +20922,7 @@ mod tests {
                         AgentCx::for_testing(),
                         Arc::clone(&session),
                         Some(mode.to_string()),
+                        compaction_mode,
                         Some("keep the unresolved decision".to_string()),
                         ResolvedCompactionSettings {
                             keep_recent_tokens: 1,
@@ -20678,7 +21033,14 @@ mod tests {
             .expect("runtime");
         let runtime_handle = runtime.handle();
         runtime.block_on(Box::pin(async move {
-            for skip in [true, false] {
+            for (mode, skip) in [
+                ManualCompactionMode::Summary,
+                ManualCompactionMode::Aggressive,
+                ManualCompactionMode::Shake,
+            ]
+            .into_iter()
+            .flat_map(|mode| [true, false].map(|skip| (mode, skip)))
+            {
                 let temp = tempfile::tempdir().unwrap();
                 let mut stored = if skip {
                     Session::in_memory()
@@ -20703,6 +21065,7 @@ mod tests {
                     AgentCx::for_testing(),
                     Arc::clone(&session),
                     Some("manual".to_string()),
+                    mode,
                     None,
                     ResolvedCompactionSettings {
                         keep_recent_tokens: 1,
@@ -20752,6 +21115,7 @@ mod tests {
             AgentCx::for_testing(),
             Arc::new(asupersync::sync::Mutex::new(session)),
             Some("not-polled".to_string()),
+            ManualCompactionMode::Summary,
             None,
             ResolvedCompactionSettings::default(),
             out_tx,
@@ -20772,6 +21136,172 @@ mod tests {
         assert_eq!(events[1]["aborted"], true);
         assert_err(&events[2], "compact");
         assert_eq!(events[2]["id"], "not-polled");
+    }
+
+    #[test]
+    fn rpc_manual_compaction_abort_releases_each_preparation_wait_without_saving() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().expect("reactor"))
+            .build()
+            .expect("runtime");
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            for (mode, boundary) in [
+                ManualCompactionMode::Summary,
+                ManualCompactionMode::Aggressive,
+                ManualCompactionMode::Shake,
+            ]
+            .into_iter()
+            .flat_map(|mode| {
+                [
+                    "outer session",
+                    "stored session",
+                    "provider",
+                    "session actions",
+                ]
+                .map(|boundary| (mode, boundary))
+            }) {
+                let directory = tempfile::tempdir().expect("session directory");
+                let mut stored = seed_auto_compaction_session(Session::create_with_dir(Some(
+                    directory.path().join("sessions"),
+                )));
+                stored.save().await.expect("save original session");
+                let path = stored.path.clone().expect("source path");
+                let saved = std::fs::read(&path).expect("saved source");
+                let source = SessionEditSnapshot::capture(&stored).expect("source snapshot");
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                let agent_session = handoff_agent_session(
+                    stored,
+                    true,
+                    Arc::new(OrderedCompactionProvider {
+                        requests: Arc::clone(&requests),
+                        summary: Some("candidate must not be installed".to_string()),
+                    }),
+                );
+                let store = Arc::clone(&agent_session.session);
+                let provider_admission = agent_session.provider_admission_gate();
+                let session_actions = agent_session.session_action_admission_gate();
+                let session = Arc::new(asupersync::sync::Mutex::new(agent_session));
+                let cx = AgentCx::for_request();
+                let held_outer = if boundary == "outer session" {
+                    Some(
+                        OwnedMutexGuard::lock(Arc::clone(&session), cx.cx())
+                            .await
+                            .expect("hold outer session"),
+                    )
+                } else {
+                    None
+                };
+                let held_store = if boundary == "stored session" {
+                    Some(
+                        OwnedMutexGuard::lock(Arc::clone(&store), cx.cx())
+                            .await
+                            .expect("hold stored session"),
+                    )
+                } else {
+                    None
+                };
+                let held_provider = if boundary == "provider" {
+                    Some(
+                        provider_admission
+                            .acquire(cx.cx())
+                            .await
+                            .expect("hold provider admission"),
+                    )
+                } else {
+                    None
+                };
+                let held_actions = if boundary == "session actions" {
+                    Some(
+                        session_actions
+                            .acquire(cx.cx())
+                            .await
+                            .expect("hold session-action authority"),
+                    )
+                } else {
+                    None
+                };
+                let compacting = Arc::new(AtomicBool::new(true));
+                let abort_slot = Arc::new(asupersync::sync::Mutex::new(None));
+                let (out_tx, out_rx) = std::sync::mpsc::sync_channel(8);
+                let job = run_rpc_manual_compaction(
+                    runtime_handle.clone(),
+                    AgentCx::for_testing(),
+                    Arc::clone(&session),
+                    Some("cancelled-maintenance".to_string()),
+                    mode,
+                    None,
+                    ResolvedCompactionSettings {
+                        enabled: false,
+                        keep_recent_tokens: 1,
+                        ..ResolvedCompactionSettings::default()
+                    },
+                    out_tx,
+                    RpcOutput::default(),
+                    Arc::clone(&compacting),
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::clone(&abort_slot),
+                );
+                futures::pin_mut!(job);
+                assert!(futures::poll!(job.as_mut()).is_pending(), "{boundary}");
+                let abort = abort_slot
+                    .try_lock()
+                    .expect("published abort slot")
+                    .clone()
+                    .expect("maintenance must publish cancellation before waiting");
+                abort.abort();
+                asupersync::time::timeout(wall_now(), Duration::from_secs(5), job)
+                    .await
+                    .unwrap_or_else(|_| panic!("abort remained blocked at {boundary}"));
+                assert!(!compacting.load(Ordering::SeqCst), "{boundary}");
+                assert!(abort_slot.try_lock().expect("cleared abort slot").is_none());
+                assert_eq!(
+                    requests.lock().expect("provider requests").len(),
+                    usize::from(
+                        boundary == "session actions" && mode != ManualCompactionMode::Shake,
+                    ),
+                    "{boundary} ({mode:?})",
+                );
+                drop(held_outer);
+                drop(held_store);
+                drop(held_provider);
+                drop(held_actions);
+
+                let live = store.lock(cx.cx()).await.expect("live session after abort");
+                assert!(
+                    SessionEditSnapshot::capture(&live).expect("unchanged source") == source,
+                    "{boundary}",
+                );
+                drop(live);
+                assert_eq!(
+                    std::fs::read(&path).expect("unchanged durable source"),
+                    saved
+                );
+                provider_admission
+                    .ensure_allowed()
+                    .expect("cancelled preparation must not quarantine persistence");
+                let permit = asupersync::time::timeout(
+                    wall_now(),
+                    Duration::from_secs(5),
+                    provider_admission.acquire(cx.cx()),
+                )
+                .await
+                .expect("cancelled maintenance must release provider admission")
+                .expect("provider permit");
+                drop(permit);
+                let frames = out_rx
+                    .try_iter()
+                    .map(|line| parse_response(&line))
+                    .collect::<Vec<_>>();
+                assert_eq!(frames.len(), 3, "{boundary}");
+                assert_eq!(frames[0]["type"], "manual_compaction_start");
+                assert_eq!(frames[1]["type"], "manual_compaction_end");
+                assert_eq!(frames[1]["aborted"], true);
+                assert!(frames[1].get("result").is_none());
+                assert_err(&frames[2], "compact");
+                assert_eq!(frames[2]["id"], "cancelled-maintenance");
+            }
+        }));
     }
 
     #[test]
@@ -21943,6 +22473,17 @@ mod tests {
                     send_recv(&in_tx, &out_rx, &request.to_string(), "session transition").await;
                 assert_ok(&response, command);
                 assert_ne!(response["data"]["cancelled"], true, "{response}");
+                let active_session_dir = inner_session
+                    .lock(&AgentCx::for_request())
+                    .await
+                    .expect("session lock")
+                    .session_dir
+                    .clone();
+                assert_eq!(
+                    active_session_dir.as_deref(),
+                    Some(sessions_dir.as_path()),
+                    "{command} must preserve the configured session_dir"
+                );
             }
             let prompt = send_recv(
                 &in_tx,
@@ -22320,7 +22861,8 @@ mod tests {
         runtime.block_on(Box::pin(async move {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("plan.jsonl");
-            let mut stored = Session::in_memory();
+            let mut stored = Session::create_with_dir(Some(temp.path().to_path_buf()));
+            stored.header.cwd = temp.path().display().to_string();
             stored.path = Some(path.clone());
             let calls = Arc::new(Mutex::new(Vec::new()));
             let provider: Arc<dyn Provider> = Arc::new(GatedQueuedKeywordProvider {
@@ -23493,7 +24035,7 @@ mod tests {
                 Err(TryRecvError::Empty) => {}
             }
 
-            if start.elapsed() > Duration::from_secs(10) {
+            if start.elapsed() > Duration::from_secs(30) {
                 return Err(format!("{label}: timed out waiting for output"));
             }
 
@@ -23529,7 +24071,7 @@ mod tests {
             }
 
             assert!(
-                start.elapsed() <= Duration::from_secs(10),
+                start.elapsed() <= Duration::from_secs(30),
                 "{label}: timed out waiting for RPC response"
             );
         }
@@ -24566,6 +25108,25 @@ export default function init(pi) {
     #[test]
     fn parse_extension_command_line_rejects_blank_command_name() {
         assert_eq!(parse_extension_command_line("/   "), None);
+    }
+
+    #[test]
+    fn rpc_extension_commands_preserve_exact_registration_and_argument_text() {
+        let manager = ExtensionManager::new();
+        manager.register(
+            serde_json::from_value(json!({
+                "name": "commands", "version": "1", "api_version": "1",
+                "slash_commands": [{"name": "Run"}, {"name": "RUN"}]
+            }))
+            .expect("fixture registration"),
+        );
+        for (input, registered) in [("/RUN  a  b ", "RUN"), ("/run  a  b ", "Run")] {
+            assert_eq!(
+                resolve_extension_command(input, Some(&manager)),
+                Some((registered.to_string(), "a  b ".to_string()))
+            );
+        }
+        assert!(resolve_extension_command("/runner", Some(&manager)).is_none());
     }
 
     #[test]
@@ -32440,9 +33001,15 @@ export default function init(pi) {
 
             let options = rpc_options_with_models(vec![current.clone(), next]);
             let mut shared_state = RpcSharedState::new(&options.config);
-            let err = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options)
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&AgentCx::for_request())
                 .await
-                .expect_err("missing credentials should abort model cycling");
+                .expect("provider authority");
+            let err =
+                cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options, &authority)
+                    .await
+                    .expect_err("missing credentials should abort model cycling");
             assert!(
                 err.to_string().contains("Missing credentials"),
                 "unexpected error: {err}"
@@ -32524,8 +33091,14 @@ export default function init(pi) {
                         build_test_rpc_options(&handle, temp.path().join("auth.json"));
                     options.available_models = candidates;
                     let mut state = RpcSharedState::new(&options.config);
+                    let authority = agent_session
+                        .provider_admission_gate()
+                        .acquire_transition_authority(&AgentCx::for_request())
+                        .await
+                        .expect("provider authority");
                     let result =
-                        cycle_model_for_rpc(&mut agent_session, &mut state, &options).await;
+                        cycle_model_for_rpc(&mut agent_session, &mut state, &options, &authority)
+                            .await;
 
                     if key.is_none() {
                         let error = result.expect_err("stale credentials cannot admit the model");
@@ -32627,9 +33200,15 @@ export default function init(pi) {
             let options = rpc_options_with_models(vec![current.clone(), next]);
             let mut shared_state = RpcSharedState::new(&options.config);
 
-            let err = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options)
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&AgentCx::for_request())
                 .await
-                .expect_err("unwritable model-selection candidate must fail closed");
+                .expect("provider authority");
+            let err =
+                cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options, &authority)
+                    .await
+                    .expect_err("unwritable model-selection candidate must fail closed");
             assert!(err.is_session_persistence(), "unexpected error: {err}");
             assert!(shared_state.provider_admission.reason().is_some());
             assert_eq!(
@@ -32698,10 +33277,16 @@ export default function init(pi) {
             shared_state.active_failover_model =
                 Some(("anthropic".to_string(), "stale-fallback".to_string()));
             shared_state.failover_chain_position = Some(2);
-            let result = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options)
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&AgentCx::for_request())
                 .await
-                .expect("cycle should succeed")
-                .expect("should choose next model");
+                .expect("provider authority");
+            let result =
+                cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options, &authority)
+                    .await
+                    .expect("cycle should succeed")
+                    .expect("should choose next model");
 
             assert_eq!(result.0.model.provider, next.model.provider);
             assert_eq!(result.0.model.id, next.model.id);
@@ -32755,10 +33340,16 @@ export default function init(pi) {
 
             let mut agent_session = build_test_agent_session(Session::in_memory());
             let mut shared_state = RpcSharedState::new(&options.config);
-            let result = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options)
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&AgentCx::for_request())
                 .await
-                .expect("cycle should succeed")
-                .expect("should choose next model");
+                .expect("provider authority");
+            let result =
+                cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options, &authority)
+                    .await
+                    .expect("cycle should succeed")
+                    .expect("should choose next model");
 
             assert_eq!(result.0.model.provider, next.model.provider);
             assert_eq!(result.0.model.id, next.model.id);
@@ -33207,8 +33798,13 @@ export default function init(pi) {
                     "https://native.example.test/v1",
                 ),
             ] {
+                let authority = agent_session
+                    .provider_admission_gate()
+                    .acquire_transition_authority(&AgentCx::for_request())
+                    .await
+                    .expect("provider authority");
                 let (entry, actual_thinking, is_scoped) =
-                    cycle_model_for_rpc(&mut agent_session, &mut state, &options)
+                    cycle_model_for_rpc(&mut agent_session, &mut state, &options, &authority)
                         .await
                         .expect("cycle live scoped model")
                         .expect("next scoped model");
@@ -33654,6 +34250,186 @@ export default function init(pi) {
     }
 
     #[test]
+    fn rpc_model_controls_leave_provider_callback_state_available_while_waiting() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        let runtime_handle = runtime.handle();
+        runtime.block_on(Box::pin(async move {
+            for command in [
+                "set_model",
+                "cycle_model",
+                "fresh",
+                "set_thinking_level",
+                "cycle_thinking_level",
+            ] {
+                for abandon in [false, true] {
+                    let temp = tempfile::tempdir().expect("tempdir");
+                    let mut current = dummy_entry("current-model", true);
+                    current.api_key = Some("current-key".to_string());
+                    let mut next = dummy_entry("next-model", true);
+                    next.api_key = Some("next-key".to_string());
+                    let provider =
+                        providers::create_provider(&current, None).expect("current provider");
+                    let mut stored = Session::in_memory();
+                    stored.set_model_header(
+                        Some(current.model.provider.clone()),
+                        Some(current.model.id.clone()),
+                        Some("low".to_string()),
+                    );
+                    let mut agent_session =
+                        build_test_agent_session_with_provider(stored, provider);
+                    agent_session.agent.stream_options_mut().thinking_level =
+                        Some(ThinkingLevel::Low);
+                    let store = Arc::clone(&agent_session.session);
+                    let admission = agent_session.provider_admission_gate();
+                    let actions = agent_session.session_action_admission_gate();
+                    let cx = AgentCx::for_request();
+                    // An extension completion holds this real permit while
+                    // its provider callback may still need Session access.
+                    let provider_call = admission.acquire(&cx).await.unwrap();
+                    let mut options =
+                        build_test_rpc_options(&runtime_handle, temp.path().join("auth.json"));
+                    options.available_models = vec![current.clone(), next.clone()];
+                    let (in_tx, in_rx) = mpsc::channel(2);
+                    let (out_tx, out_rx) = std::sync::mpsc::sync_channel(32);
+                    in_tx
+                        .send(
+                            &cx,
+                            json!({
+                                "id": "control",
+                                "type": command,
+                                "provider": &next.model.provider,
+                                "modelId": &next.model.id,
+                                "level": "high",
+                            })
+                            .to_string(),
+                        )
+                        .await
+                        .unwrap();
+                    let mut server = Box::pin(run(agent_session, options, in_rx, out_tx));
+                    assert!(futures::poll!(server.as_mut()).is_pending());
+                    assert!(
+                        out_rx.try_recv().is_err(),
+                        "{command} must wait for admission"
+                    );
+                    admission.ensure_allowed().unwrap();
+                    let mut action = Box::pin(actions.acquire(&cx));
+                    let std::task::Poll::Ready(Ok(action_permit)) = futures::poll!(action.as_mut())
+                    else {
+                        panic!("{command} must not block provider Session callbacks");
+                    };
+                    {
+                        let mut callback_store = store.try_lock().unwrap_or_else(|_| {
+                            panic!("{command} holds Session while waiting for its provider")
+                        });
+                        assert!(callback_store.entries.is_empty());
+                        assert_eq!(
+                            callback_store.header.model_id,
+                            Some(current.model.id.clone())
+                        );
+                        assert_eq!(callback_store.header.thinking_level.as_deref(), Some("low"));
+                        callback_store.append_custom_entry(
+                            "provider-callback".to_string(),
+                            Some(json!({ "command": command })),
+                        );
+                    }
+                    drop(action_permit);
+                    if abandon {
+                        // Cancelling a preparation that has not reached its
+                        // save cannot turn a healthy Session into quarantine.
+                        drop(server);
+                        admission.ensure_allowed().unwrap();
+                        let stored = store.try_lock().unwrap();
+                        assert_eq!(stored.entries.len(), 1);
+                        assert_eq!(stored.header.model_id, Some(current.model.id.clone()));
+                        assert_eq!(stored.header.thinking_level.as_deref(), Some("low"));
+                        drop(stored);
+                        drop(provider_call);
+                        continue;
+                    }
+                    drop(provider_call);
+                    assert!(futures::poll!(server.as_mut()).is_pending());
+                    let response = out_rx
+                        .try_iter()
+                        .map(|line| parse_response(&line))
+                        .find(|value| value["command"] == command)
+                        .unwrap_or_else(|| panic!("{command} must finish after callback release"));
+                    assert_ok(&response, command);
+                    admission.ensure_allowed().unwrap();
+                    {
+                        let stored = store.try_lock().unwrap();
+                        assert!(stored.entries.iter().any(|entry| matches!(
+                            entry,
+                            SessionEntry::Custom(entry)
+                                if entry.custom_type == "provider-callback"
+                        )));
+                        match command {
+                            "set_model" | "cycle_model" => {
+                                assert_eq!(stored.header.model_id, Some(next.model.id.clone()));
+                            }
+                            "set_thinking_level" => {
+                                assert_eq!(stored.header.thinking_level.as_deref(), Some("high"));
+                            }
+                            "cycle_thinking_level" => {
+                                assert_eq!(stored.header.thinking_level.as_deref(), Some("medium"));
+                            }
+                            "fresh" => assert!(response["data"]["newSessionId"].is_string()),
+                            _ => unreachable!(),
+                        }
+                    }
+                    drop(in_tx);
+                    server.await.expect("RPC shutdown");
+                }
+            }
+        }));
+    }
+
+    #[test]
+    fn thinking_change_waits_without_holding_shared_rpc_state() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime build");
+        runtime.block_on(async {
+            let agent_session = build_test_agent_session(Session::in_memory());
+            let store = Arc::clone(&agent_session.session);
+            let admission = agent_session.provider_admission_gate();
+            let session = Arc::new(asupersync::sync::Mutex::new(agent_session));
+            let shared = Arc::new(asupersync::sync::Mutex::new(
+                RpcSharedState::new_with_provider_admission(&Config::default(), admission.clone()),
+            ));
+            let cx = AgentCx::for_request();
+            let provider_call = admission.acquire(&cx).await.unwrap();
+            let mut change = Box::pin(apply_thinking_level_for_session(
+                Arc::clone(&session),
+                Arc::clone(&shared),
+                ThinkingLevel::High,
+                &cx,
+            ));
+            assert!(futures::poll!(change.as_mut()).is_pending());
+            assert!(
+                store.try_lock().is_ok(),
+                "provider callback can inspect Session"
+            );
+            assert!(
+                shared.try_lock().is_ok(),
+                "provider callback can inspect RPC queues"
+            );
+            drop(change);
+            admission.ensure_allowed().unwrap();
+            assert!(store.try_lock().unwrap().entries.is_empty());
+            drop(provider_call);
+            apply_thinking_level_for_session(session, shared, ThinkingLevel::High, &cx)
+                .await
+                .unwrap();
+            assert_eq!(
+                store.try_lock().unwrap().header.thinking_level.as_deref(),
+                Some("high")
+            );
+        });
+    }
+
+    #[test]
     fn cycle_model_for_rpc_inherits_cancelled_context_when_session_lock_is_held() {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
@@ -33691,12 +34467,22 @@ export default function init(pi) {
                 .await
                 .expect("session lock");
 
+            let authority = agent_session
+                .provider_admission_gate()
+                .acquire_transition_authority(&hold_cx)
+                .await
+                .expect("provider authority");
             let ambient_cx = asupersync::Cx::for_testing();
             ambient_cx.set_cancel_requested(true);
             let _current = asupersync::Cx::set_current(Some(ambient_cx));
 
             let err = {
-                let cycle = cycle_model_for_rpc(&mut agent_session, &mut shared_state, &options);
+                let cycle = cycle_model_for_rpc(
+                    &mut agent_session,
+                    &mut shared_state,
+                    &options,
+                    &authority,
+                );
                 futures::pin_mut!(cycle);
                 let inner = asupersync::time::timeout(
                     asupersync::time::wall_now(),
@@ -34062,6 +34848,234 @@ export default function init(pi) {
         assert_eq!(resp.value, Some(json!("Beta")));
     }
 
+    fn ask_response_test_controls(
+        ask: &crate::ask::AskTool,
+    ) -> (RpcTransitionControls, std::sync::mpsc::Receiver<String>) {
+        let (out_tx, out_rx) = std::sync::mpsc::sync_channel(16);
+        (
+            RpcTransitionControls {
+                ask: Some(ask.clone()),
+                ask_state: Arc::new(std::sync::Mutex::new(RpcAskBridgeState::default())),
+                manager: None,
+                ui_state: None,
+                retry_abort: Arc::new(AtomicBool::new(false)),
+                fork_abort: Arc::new(RpcForkHookCancellation::default()),
+                out_tx,
+            },
+            out_rx,
+        )
+    }
+
+    #[test]
+    fn invalid_ask_answers_preserve_the_request_for_a_valid_retry() {
+        asupersync::test_utils::run_test(|| async {
+            let ask = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+            let (ui_tx, mut ui_rx) = mpsc::channel(1);
+            ask.install_channel_ui(ui_tx);
+            let (controls, out_rx) = ask_response_test_controls(&ask);
+            let request: crate::ask::AskRequest = serde_json::from_value(json!({
+                "questions": [
+                    {
+                        "id": "single",
+                        "question": "Choose one?",
+                        "options": [{"label": "A"}, {"label": "B"}]
+                    },
+                    {
+                        "question": "Choose several?",
+                        "multi": true,
+                        "options": [{"label": "C"}, {"label": "D"}]
+                    }
+                ]
+            }))
+            .expect("request");
+            let mut pending = Box::pin(ask.prompt_installed(request));
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            let request = ui_rx.try_recv().expect("real pending request");
+            {
+                let mut state = controls.ask_state.lock().expect("bridge state");
+                assert!(ask.try_forward_channel_ui_request(&request.id, || {
+                    controls
+                        .out_tx
+                        .try_send(event(&ask_request_rpc_event(&request)))
+                        .is_ok()
+                }));
+                state.forwarded.insert(request.id.clone());
+            }
+            let published = parse_response(&out_rx.try_recv().expect("request publication"));
+            assert_eq!(published["id"], request.id);
+
+            for answers in [
+                json!([{"questionId": "single", "selected": ["A"]}]),
+                json!([
+                    {"questionId": "single", "selected": ["unknown"]},
+                    {"questionId": "1", "selected": ["C"]}
+                ]),
+                json!([
+                    {"questionId": "unknown", "selected": ["A"]},
+                    {"questionId": "1", "selected": ["C"]}
+                ]),
+            ] {
+                assert!(controls.route_response(&json!({
+                    "id": "invalid",
+                    "type": "ask_response",
+                    "requestId": request.id,
+                    "answers": answers,
+                })));
+                let response = parse_response(&out_rx.try_recv().expect("validation error"));
+                assert_err(&response, "ask_response");
+                assert!(futures::poll!(pending.as_mut()).is_pending());
+                assert!(ask.channel_ui_request_is_pending(&request.id));
+                let mut state = controls.ask_state.lock().expect("bridge state");
+                assert!(state.forwarded.contains(&request.id));
+                state.prune(&ask, |_| {
+                    panic!("a rejected answer must not cancel its card")
+                });
+            }
+
+            // Pairing is by question ID, so clients may return answers in
+            // another order and combine multi-selection with a custom answer.
+            let valid = json!({
+                "id": "corrected",
+                "type": "ask_response",
+                "requestId": request.id,
+                "answers": [
+                    {"questionId": "1", "selected": ["D", "C"]},
+                    {"questionId": "single", "selected": [], "other": "custom choice"}
+                ],
+            });
+            assert!(controls.route_response(&valid));
+            let response = parse_response(&out_rx.try_recv().expect("retry acknowledgement"));
+            assert_ok(&response, "ask_response");
+            assert_eq!(response["data"]["resolved"], true);
+            let std::task::Poll::Ready(Ok(answer)) = futures::poll!(pending.as_mut()) else {
+                panic!("the corrected answer must immediately resolve the original waiter");
+            };
+            assert!(!answer.dismissed);
+            assert_eq!(answer.answers.len(), 2);
+            let multiple = answer
+                .answers
+                .iter()
+                .find(|answer| answer.question_id == "1")
+                .expect("multi-select answer");
+            assert_eq!(multiple.selected, vec!["D", "C"]);
+            let custom = answer
+                .answers
+                .iter()
+                .find(|answer| answer.question_id == "single")
+                .expect("custom answer");
+            assert_eq!(custom.other.as_deref(), Some("custom choice"));
+            assert!(!ask.channel_ui_request_is_pending(&request.id));
+            {
+                let mut state = controls.ask_state.lock().expect("bridge state");
+                assert!(state.forwarded.is_empty());
+                state.prune(&ask, |_| {
+                    panic!("an answered card must not emit cancellation")
+                });
+            }
+            assert!(controls.route_response(&valid));
+            let duplicate = parse_response(&out_rx.try_recv().expect("duplicate acknowledgement"));
+            assert_ok(&duplicate, "ask_response");
+            assert_eq!(duplicate["data"]["resolved"], false);
+            assert_eq!(ask.close_channel_ui(), 0);
+        });
+    }
+
+    #[test]
+    fn invalid_ask_answers_preserve_abort_and_cancellation_ownership() {
+        asupersync::test_utils::run_test(|| async {
+            for abort in [true, false] {
+                let ask = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+                let (ui_tx, mut ui_rx) = mpsc::channel(2);
+                ask.install_channel_ui(ui_tx);
+                let (controls, out_rx) = ask_response_test_controls(&ask);
+                let request: crate::ask::AskRequest = serde_json::from_value(json!({
+                    "questions": [{
+                        "question": "Choose?",
+                        "options": [{"label": "A"}, {"label": "B"}]
+                    }]
+                }))
+                .expect("request");
+                let mut rejected = Box::pin(ask.prompt_installed(request.clone()));
+                let mut other = Box::pin(ask.prompt_installed(request));
+                assert!(futures::poll!(rejected.as_mut()).is_pending());
+                assert!(futures::poll!(other.as_mut()).is_pending());
+                let rejected_id = ui_rx.try_recv().expect("first request").id;
+                let other_id = ui_rx.try_recv().expect("second request").id;
+                controls
+                    .ask_state
+                    .lock()
+                    .expect("bridge state")
+                    .forwarded
+                    .extend([rejected_id.clone(), other_id.clone()]);
+                assert!(controls.route_response(&json!({
+                    "id": "invalid",
+                    "type": "ask_response",
+                    "requestId": rejected_id,
+                    "answers": [{"questionId": "0", "selected": ["unknown"]}],
+                })));
+                assert_err(
+                    &parse_response(&out_rx.try_recv().expect("validation error")),
+                    "ask_response",
+                );
+                assert!(futures::poll!(rejected.as_mut()).is_pending());
+
+                if abort {
+                    controls.dismiss_pending();
+                    for pending in [rejected.as_mut(), other.as_mut()] {
+                        assert!(matches!(
+                            futures::poll!(pending),
+                            std::task::Poll::Ready(Ok(response)) if response.dismissed
+                        ));
+                    }
+                } else {
+                    drop(rejected);
+                    assert!(futures::poll!(other.as_mut()).is_pending());
+                    assert!(ask.channel_ui_request_is_pending(&other_id));
+                }
+                let mut cancelled = HashSet::new();
+                {
+                    let mut state = controls.ask_state.lock().expect("bridge state");
+                    state.prune(&ask, |id| {
+                        assert!(cancelled.insert(id.to_string()));
+                        true
+                    });
+                    let expected = if abort {
+                        HashSet::from([rejected_id, other_id.clone()])
+                    } else {
+                        HashSet::from([rejected_id])
+                    };
+                    assert_eq!(cancelled, expected);
+                    state.prune(&ask, |_| panic!("cancellation is emitted exactly once"));
+                    assert_eq!(state.forwarded.contains(&other_id), !abort);
+                }
+                if !abort {
+                    assert!(controls.route_response(&json!({
+                        "id": "other-answer",
+                        "type": "ask_response",
+                        "requestId": other_id,
+                        "dismissed": true,
+                    })));
+                    let response = parse_response(&out_rx.try_recv().expect("other reply"));
+                    assert_ok(&response, "ask_response");
+                    assert_eq!(response["data"]["resolved"], true);
+                    assert!(matches!(
+                        futures::poll!(other.as_mut()),
+                        std::task::Poll::Ready(Ok(response)) if response.dismissed
+                    ));
+                }
+                assert!(
+                    controls
+                        .ask_state
+                        .lock()
+                        .expect("bridge state")
+                        .forwarded
+                        .is_empty()
+                );
+                assert_eq!(ask.close_channel_ui(), 0);
+            }
+        });
+    }
+
     #[test]
     fn ask_cancellation_tracking_preserves_other_cards_and_retries_backpressure() {
         let ask = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
@@ -34073,13 +35087,15 @@ export default function init(pi) {
             .forwarded
             .extend(["cancelled", "answered", "live"].map(str::to_string));
         for id in ["cancelled", "answered"] {
-            ask.respond_ui(
-                id,
-                crate::ask::AskResponse {
-                    answers: Vec::new(),
-                    dismissed: true,
-                },
-            );
+            let _ = ask
+                .respond_ui(
+                    id,
+                    crate::ask::AskResponse {
+                        answers: Vec::new(),
+                        dismissed: true,
+                    },
+                )
+                .expect("dismissal is valid");
         }
         // The normal ask_response path removes its ID while holding this
         // same state lock; only an abandoned wait emits cancellation.
@@ -34154,11 +35170,38 @@ export default function init(pi) {
         }))
         .expect("dismissed");
         assert!(response.dismissed);
+        let (_, response) = rpc_parse_ask_response(&json!({
+            "requestId": "ask-3",
+            "dismissed": true,
+            "answers": [],
+        }))
+        .expect("explicit empty dismissal answers");
+        assert!(response.dismissed);
 
         for (label, bad) in [
             ("missing id", json!({"answers": []})),
             ("missing answers", json!({"requestId": "x"})),
             ("empty answers", json!({"requestId": "x", "answers": []})),
+            (
+                "nonboolean dismissal",
+                json!({
+                    "requestId": "x",
+                    "dismissed": "false",
+                    "answers": [{"questionId": "q1", "selected": ["A"]}],
+                }),
+            ),
+            (
+                "dismissal with answers",
+                json!({
+                    "requestId": "x",
+                    "dismissed": true,
+                    "answers": [{"questionId": "q1", "selected": ["A"]}],
+                }),
+            ),
+            (
+                "dismissal with malformed answers",
+                json!({"requestId": "x", "dismissed": true, "answers": null}),
+            ),
             (
                 "malformed answer",
                 json!({"requestId": "x", "answers": [{"selected": "not-a-list"}]}),

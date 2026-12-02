@@ -827,6 +827,155 @@ fn new_session_thinking_level_resolves_configured_default() {
 }
 
 #[test]
+fn classic_ask_keyboard_navigation_multiselect_and_typed_other() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+    tool.register_channel_ui_request_for_tests("keyboard-ask");
+    app.ask_tool = Some(tool);
+    let request: crate::ask::AskRequest = serde_json::from_value(json!({
+        "questions": [
+            {"question":"Choose tools?","multi":true,"options":[
+                {"label":"Alpha"},{"label":"Beta"},{"label":"Gamma"}]},
+            {"question":"Anything else?","options":[{"label":"Yes"},{"label":"No"}]}
+        ]
+    }))
+    .unwrap();
+    app.handle_pi_message(PiMsg::AskUiRequest(crate::ask::AskUiRequest {
+        id: "keyboard-ask".to_string(),
+        request,
+    }));
+    app.agent_state = AgentState::ToolRunning;
+
+    // Empty multi-select is not implicitly confirmed.
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+    assert_eq!(app.active_ask_ui.as_ref().unwrap().question_index, 0);
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+    assert_eq!(app.active_ask_ui.as_ref().unwrap().selected, 1);
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Space)));
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Up)));
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Space)));
+    let card = app.active_ask_ui.as_ref().unwrap();
+    assert!(
+        app.messages[card.message_index]
+            .content
+            .contains("> [x] 1) Alpha")
+    );
+    assert_eq!(card.checked, vec![1, 0]);
+
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+    let card = app.active_ask_ui.as_ref().expect("second question");
+    assert_eq!(card.question_index, 1);
+    assert_eq!(card.answers[0].selected, vec!["Alpha", "Beta"]);
+    assert!(
+        card.checked.is_empty(),
+        "selection must reset for next question"
+    );
+    assert_eq!(card.selected, 0);
+
+    // Text still bypasses the cursor; arbitrary Other is not coerced to Yes.
+    app.input.set_value("custom free text");
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+    assert!(app.active_ask_ui.is_none());
+    assert!(app.message_queue.lock().unwrap().pop_steering().is_empty());
+}
+
+#[test]
+fn program_status_tracks_classic_approval_and_turn_outcome() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let _ = app.update(Message::new(PiMsg::AgentStart));
+    assert_eq!(app.program_status.reported(), Some(TerminalStatus::Working));
+    let _ = app.update(Message::new(PiMsg::ExtensionUiRequest(
+        ExtensionUiRequest::new_capability_prompt("permission", "example", "read", json!({})),
+    )));
+    assert_eq!(
+        app.program_status.reported(),
+        Some(TerminalStatus::Permission)
+    );
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
+    assert_eq!(app.program_status.reported(), Some(TerminalStatus::Working));
+    let _ = app.update(Message::new(PiMsg::AgentDone {
+        usage: None,
+        stop_reason: StopReason::Aborted,
+        error_message: Some("cancelled".into()),
+    }));
+    assert_eq!(app.program_status.reported(), Some(TerminalStatus::Idle));
+    let _ = app.update(Message::new(PiMsg::AgentError("provider failed".into())));
+    assert_eq!(app.program_status.reported(), Some(TerminalStatus::Error));
+}
+
+#[test]
+fn classic_ask_duplicate_typed_selections_deliver_one_valid_answer_per_option() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+    let (ui_tx, mut ui_rx) = mpsc::channel(1);
+    tool.install_channel_ui(ui_tx);
+    app.ask_tool = Some(tool.clone());
+    let request: crate::ask::AskRequest = serde_json::from_value(json!({
+        "questions": [{
+            "id": "choices", "question": "Which choices?", "multi": true,
+            "options": [{"label": "A"}, {"label": "B"}, {"label": "C"}]
+        }]
+    }))
+    .expect("ask request");
+    let mut pending = Box::pin(tool.prompt_installed(request));
+    let request = runtime.block_on(async {
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        ui_rx.try_recv().expect("real Ask reaches the UI")
+    });
+    let request_id = request.id.clone();
+    app.input.set_value("saved draft");
+    app.handle_pi_message(PiMsg::AskUiRequest(request));
+    app.agent_state = AgentState::ToolRunning;
+    app.input.set_value("1,2,1");
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+
+    assert!(app.active_ask_ui.is_none());
+    assert!(!tool.channel_ui_request_is_pending(&request_id));
+    assert_eq!(app.input.value(), "saved draft");
+    let response = runtime.block_on(pending).expect("valid answer delivered");
+    assert!(!response.dismissed);
+    assert_eq!(response.answers.len(), 1);
+    assert_eq!(response.answers[0].question_id, "choices");
+    assert_eq!(response.answers[0].selected, vec!["A", "B"]);
+    assert!(response.answers[0].other.is_none());
+    assert!(app.message_queue.lock().unwrap().pop_steering().is_empty());
+}
+
+#[test]
+fn classic_ask_escape_does_not_submit_selected_option() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let tool = crate::ask::AskTool::new(crate::ask::AskPolicy::Error);
+    let (ui_tx, mut ui_rx) = mpsc::channel(1);
+    tool.install_channel_ui(ui_tx);
+    app.ask_tool = Some(tool.clone());
+    let request: crate::ask::AskRequest = serde_json::from_value(json!({
+        "questions": [{"question":"Approve?","options":[{"label":"Yes"},{"label":"No"}]}]
+    }))
+    .unwrap();
+    let mut pending = Box::pin(tool.prompt_installed(request));
+    let ui_request = runtime.block_on(async {
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        ui_rx.try_recv().expect("real Ask reaches the UI")
+    });
+    let request_id = ui_request.id.clone();
+    app.handle_pi_message(PiMsg::AskUiRequest(ui_request));
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Down)));
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
+    assert!(app.active_ask_ui.is_none());
+    assert!(!tool.channel_ui_request_is_pending(&request_id));
+    assert_eq!(app.status_message.as_deref(), Some("Question dismissed"));
+    let response = runtime.block_on(pending).expect("dismissal delivered");
+    assert!(response.dismissed);
+    assert!(response.answers.is_empty());
+}
+
+#[test]
 fn cancelled_ask_cards_release_the_editor_for_a_successor() {
     let dir = tempdir();
     let mut app = build_test_app(dir.path().to_path_buf());
@@ -854,7 +1003,8 @@ fn cancelled_ask_cards_release_the_editor_for_a_successor() {
                 answers: Vec::new(),
                 dismissed: true,
             },
-        );
+        )
+        .expect("dismissal is valid");
     }
     let _ = app.handle_pi_message(PiMsg::AskUiRequest(crate::ask::AskUiRequest {
         id: "successor".to_string(),
@@ -878,7 +1028,8 @@ fn cancelled_ask_cards_release_the_editor_for_a_successor() {
             answers: Vec::new(),
             dismissed: true,
         },
-    );
+    )
+    .expect("dismissal is valid");
     let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
     assert!(app.active_ask_ui.is_none());
     assert_eq!(app.input.value(), "original draft");
@@ -1032,6 +1183,114 @@ fn ask_card_answer_is_not_queued_as_steering_while_agent_busy() {
         "Escape on a card must not abort the turn"
     );
     assert_eq!(app.agent_state, AgentState::ToolRunning);
+}
+
+#[test]
+fn classic_extension_confirm_and_select_support_arrows_and_preserve_typed_input() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    let manager = crate::extensions::ExtensionManager::new();
+    let (ui_tx, mut ui_rx) = mpsc::channel(8);
+    manager.set_ui_sender(ui_tx);
+    app.extensions = Some(manager.clone());
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let mut ask = |app: &mut PiApp, request: ExtensionUiRequest, keys: &[KeyType]| {
+        let mut request_future = Box::pin(manager.request_ui(request.with_timeout_ms(5_000)));
+        let delivered = runtime.block_on(async {
+            assert!(futures::poll!(request_future.as_mut()).is_pending());
+            let cx = asupersync::Cx::for_request();
+            ui_rx.recv(&cx).await.expect("extension request delivered")
+        });
+        app.handle_pi_message(PiMsg::ExtensionUiRequest(delivered));
+        for &code in keys {
+            let _ = app.update(Message::new(KeyMsg::from_type(code)));
+        }
+        runtime
+            .block_on(request_future)
+            .expect("prompt resolves")
+            .expect("extension response")
+    };
+
+    // A bare Enter is a denial; explicit Up+Enter is an approval.
+    let confirm =
+        |id| ExtensionUiRequest::new(id, "confirm", json!({"title":"Approve?","message":"Run?"}));
+    let denied = ask(&mut app, confirm("confirm-no"), &[KeyType::Enter]);
+    assert_eq!(denied.value, Some(json!(false)));
+    let allowed = ask(
+        &mut app,
+        confirm("confirm-yes"),
+        &[KeyType::Up, KeyType::Enter],
+    );
+    assert_eq!(allowed.value, Some(json!(true)));
+    let cancelled = ask(&mut app, confirm("confirm-cancel"), &[KeyType::Esc]);
+    assert!(cancelled.cancelled);
+
+    let select = |id| {
+        ExtensionUiRequest::new(
+            id,
+            "select",
+            json!({
+                "title":"Deploy",
+                "options":[{"label":"Test","value":"test"},{"label":"Production","value":"prod"}]
+            }),
+        )
+    };
+    let chosen = ask(
+        &mut app,
+        select("select-arrow"),
+        &[KeyType::Down, KeyType::Enter],
+    );
+    assert_eq!(chosen.value, Some(json!("prod")));
+    // Numeric replies still work with the existing parser.
+    let mut request_future =
+        Box::pin(manager.request_ui(select("select-typed").with_timeout_ms(5_000)));
+    let delivered = runtime.block_on(async {
+        assert!(futures::poll!(request_future.as_mut()).is_pending());
+        let cx = asupersync::Cx::for_request();
+        ui_rx.recv(&cx).await.expect("typed request delivered")
+    });
+    app.handle_pi_message(PiMsg::ExtensionUiRequest(delivered));
+    app.input.set_value("1");
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Enter)));
+    assert_eq!(
+        runtime.block_on(request_future).unwrap().unwrap().value,
+        Some(json!("test"))
+    );
+    assert!(app.active_extension_ui_navigation.is_none());
+}
+
+#[test]
+fn classic_extension_navigation_only_updates_its_current_card() {
+    let dir = tempdir();
+    let mut app = build_test_app(dir.path().to_path_buf());
+    app.handle_pi_message(PiMsg::ExtensionUiRequest(ExtensionUiRequest::new(
+        "selection",
+        "select",
+        json!({
+            "title":"Target", "options":["one","two","three"]
+        }),
+    )));
+    let nav = app
+        .active_extension_ui_navigation
+        .as_ref()
+        .expect("selection navigation");
+    let original_index = nav.message_index;
+    assert_eq!(nav.selected, 0);
+    let before = app.messages.len();
+    // Up wraps and updates the original card instead of emitting new lines.
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Up)));
+    let nav = app.active_extension_ui_navigation.as_ref().unwrap();
+    assert_eq!(nav.selected, 2);
+    assert!(app.messages[original_index].content.contains("> 3) three"));
+    assert_eq!(app.messages.len(), before);
+    // Input-only prompts never appropriate arrows for selection.
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
+    app.handle_pi_message(PiMsg::ExtensionUiRequest(ext_input_card(
+        "input",
+        "Free text?",
+    )));
+    assert!(app.active_extension_ui_navigation.is_none());
+    let _ = app.update(Message::new(KeyMsg::from_type(KeyType::Esc)));
 }
 
 /// bd-1qol9 harness helpers: a minimal text-answer extension card.

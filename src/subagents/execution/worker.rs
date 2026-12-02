@@ -1155,6 +1155,30 @@ mod tests {
                 .expect("worker details") // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Native operation details are the observed public contract.
         }
 
+        async fn call_with_privacy(
+            &self,
+            input: Value,
+            privacy: crate::text_completion::AuxiliaryPrivacySnapshot,
+        ) -> Value {
+            let protect = |parts: &[&str]| privacy.project_inputs(parts);
+            let snapshot = || privacy.clone();
+            self.tool
+                .execute_with_invocation(
+                    "warm-fixture-privacy",
+                    input,
+                    None,
+                    crate::tools::ToolInvocationContext {
+                        protect: &protect,
+                        host: None,
+                        snapshot_privacy: &snapshot,
+                    },
+                )
+                .await
+                .expect("native worker operation") // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- This regression requires successful real tool admission.
+                .details
+                .expect("worker details") // ubs:ignore[rust.panic.expect,rust.ownership.unwrap-expect] -- Native operation details are the observed public contract.
+        }
+
         async fn wait(&self, worker: &str, turn: u64) -> Value {
             self.call(json!({"operation":"worker_wait", "workerId":worker, "turnId":turn, "timeoutMs":5000})).await
         }
@@ -1631,21 +1655,18 @@ done
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let started = crate::subagents::worker::execute(
-                    &fixture.tool,
-                    json!({
-                        "operation":"pool_start", "agent":"worker", "concurrency":1,
-                        "maxBatchSize":2, "yieldResults":true,
-                        "tasks":["first-task", "second-task"],
-                        "outputSchema":{"type":"object", "required":["value"],
-                            "additionalProperties":false, "properties":{"value":{"type":"string"}}}
-                    }),
-                    privacy,
-                )
-                .await
-                .unwrap()
-                .details
-                .unwrap();
+                let started = fixture
+                    .call_with_privacy(
+                        json!({
+                            "operation":"pool_start", "agent":"worker", "concurrency":1,
+                            "maxBatchSize":2, "yieldResults":true,
+                            "tasks":["first-task", "second-task"],
+                            "outputSchema":{"type":"object", "required":["value"],
+                                "additionalProperties":false, "properties":{"value":{"type":"string"}}}
+                        }),
+                        privacy,
+                    )
+                    .await;
                 let pool = field(&started, "poolId");
                 let failed = fixture
                     .call(json!({"operation":"pool_wait", "poolId":pool,
@@ -2391,10 +2412,13 @@ done
         let fixture = Fixture::new(RPC_CHILD);
         let mut peer = Fixture::new(RPC_CHILD);
         peer.owner.clone_from(&fixture.owner);
-        peer.tool.bind_job_session_scope(crate::jobs::JobSessionScope::fixed(&peer.owner));
+        peer.tool
+            .bind_job_session_scope(crate::jobs::JobSessionScope::fixed(&peer.owner));
         let scope = fixture.tool.job_session_scope.clone();
         let hub = scope.agent_hub_for_session(&fixture.owner).unwrap();
-        let runtime = asupersync::runtime::RuntimeBuilder::current_thread().build().unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
         runtime.block_on(async {
             let started = fixture.call(json!({"operation":"worker_start", "agent":"worker", "task":"immediate answer"})).await;
             let worker = field(&started, "workerId");

@@ -880,7 +880,7 @@ where
     deserializer.deserialize_seq(ModelsVisitor)
 }
 
-/// Effective provider settings used by OpenAI-compatible model discovery.
+/// Effective provider settings used by live model discovery.
 ///
 /// This mirrors the provider-level merge performed for normal inference so a
 /// `models.json` endpoint, credential, header, or auth-header override cannot
@@ -894,8 +894,42 @@ pub(crate) struct ModelCatalogProviderConfig {
     pub(crate) auth_header: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NativeModelCatalog {
+    Anthropic,
+    Gemini,
+}
+
+impl NativeModelCatalog {
+    pub(crate) fn for_route(provider: &str, api: &str) -> Option<Self> {
+        match (canonical_provider_id(provider)?, api) {
+            ("anthropic", "anthropic-messages") => Some(Self::Anthropic),
+            ("google", "google-generative-ai") => Some(Self::Gemini),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn key_header(self) -> &'static str {
+        match self {
+            Self::Anthropic => "x-api-key",
+            Self::Gemini => "x-goog-api-key",
+        }
+    }
+}
+
+impl ModelCatalogProviderConfig {
+    pub(crate) fn needs_catalog_credential(&self, native: Option<NativeModelCatalog>) -> bool {
+        (self.auth_header || native.is_some())
+            && !has_complete_catalog_header(&self.headers, "authorization")
+            && !native.is_some_and(|protocol| {
+                has_complete_catalog_header(&self.headers, protocol.key_header())
+            })
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct PreparedModelCatalogProviderConfig {
+    native: Option<NativeModelCatalog>,
     route: ModelCatalogProviderConfig,
     fallback_api_key: Option<String>,
     deferred_headers: HashMap<String, String>,
@@ -904,7 +938,7 @@ pub(crate) struct PreparedModelCatalogProviderConfig {
 
 impl PreparedModelCatalogProviderConfig {
     pub(crate) fn requires_runtime_api_key(&self) -> bool {
-        self.route.auth_header && !has_complete_custom_authorization_header(&self.route.headers)
+        self.route.needs_catalog_credential(self.native)
     }
 
     pub(crate) fn into_route(
@@ -4600,38 +4634,39 @@ fn resolve_headers_with_base(
     resolved
 }
 
-fn has_complete_custom_authorization_header(headers: &HashMap<String, String>) -> bool {
-    let mut authorization_headers = headers
+fn has_complete_catalog_header(headers: &HashMap<String, String>, header: &str) -> bool {
+    let mut matching = headers
         .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("Authorization"));
-    let Some((_, value)) = authorization_headers.next() else {
+        .filter(|(name, _)| name.eq_ignore_ascii_case(header));
+    let Some((_, value)) = matching.next() else {
         return false;
     };
-
-    !value.trim().is_empty() && authorization_headers.next().is_none()
+    !value.trim().is_empty() && matching.next().is_none()
 }
 
 fn prepare_model_catalog_headers(
     headers: Option<&HashMap<String, String>>,
     base_dir: Option<&Path>,
+    native: Option<NativeModelCatalog>,
 ) -> (HashMap<String, String>, HashMap<String, String>) {
     let mut deferred = headers.cloned().unwrap_or_default();
-    let mut authorization_names = deferred
-        .keys()
-        .filter(|name| name.eq_ignore_ascii_case("Authorization"));
-    let Some(authorization_name) = authorization_names.next().cloned() else {
-        return (HashMap::new(), deferred);
-    };
-    if authorization_names.next().is_some() {
-        return (HashMap::new(), deferred);
+    let mut resolved = HashMap::new();
+    for auth_name in
+        std::iter::once("authorization").chain(native.map(NativeModelCatalog::key_header))
+    {
+        let mut names = deferred
+            .keys()
+            .filter(|name| name.eq_ignore_ascii_case(auth_name));
+        let Some(name) = names.next().cloned() else {
+            continue;
+        };
+        if names.next().is_none()
+            && let Some(raw) = deferred.remove(&name)
+            && let Some(value) = resolve_value_with_base(&raw, base_dir)
+        {
+            resolved.insert(name, value);
+        }
     }
-
-    let Some(unresolved_value) = deferred.remove(&authorization_name) else {
-        return (HashMap::new(), deferred);
-    };
-    let resolved = resolve_value_with_base(&unresolved_value, base_dir)
-        .map(|value| HashMap::from([(authorization_name, value)]))
-        .unwrap_or_default();
     (resolved, deferred)
 }
 
@@ -5401,8 +5436,9 @@ fn prepare_model_catalog_provider_config_from_loaded(
     let (_, api, base_url, auth_header) =
         resolved_provider_transport(configured_provider, provider_config);
     let base_dir = models_path.parent();
+    let native = NativeModelCatalog::for_route(configured_provider, &api);
     let (headers, deferred_headers) = provider_headers_snapshot.map_or_else(
-        || prepare_model_catalog_headers(provider_config.headers.as_ref(), base_dir),
+        || prepare_model_catalog_headers(provider_config.headers.as_ref(), base_dir, native),
         |snapshot| {
             (
                 snapshot
@@ -5414,6 +5450,7 @@ fn prepare_model_catalog_provider_config_from_loaded(
         },
     );
     Ok(Some(PreparedModelCatalogProviderConfig {
+        native,
         route: ModelCatalogProviderConfig {
             base_url,
             api,

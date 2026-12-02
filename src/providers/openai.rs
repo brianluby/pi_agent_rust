@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 
 #[path = "openai_completion.rs"]
-mod completion;
+pub(super) mod completion;
 #[path = "openai_deepseek.rs"]
 mod deepseek;
 #[path = "openai_openrouter.rs"]
@@ -396,10 +396,13 @@ impl OpenAIProvider {
     }
 
     fn supports_plain_reasoning_effort(&self) -> bool {
+        // Morse speaks the plain OpenAI reasoning_effort field, not DeepSeek's
+        // thinking toggle or OpenRouter's reasoning object. Keep an explicit
+        // compat override authoritative for models and custom deployments.
         self.compat
             .as_ref()
             .and_then(|compat| compat.supports_reasoning_effort)
-            == Some(true)
+            .unwrap_or_else(|| canonical_provider_id(&self.provider) == Some("morse"))
     }
 
     fn is_sap_ai_core(&self) -> bool {
@@ -1131,11 +1134,14 @@ impl Provider for OpenAIProvider {
                 self.model.clone(),
                 self.api().to_string(),
                 self.name().to_string(),
-                native_audio,
                 options.usage_observer.clone(),
-                self.is_openrouter()
-                    .then(|| openrouter::origin(&self.base_url))
-                    .flatten(),
+                completion::Dialect::OpenAI {
+                    audio_input: native_audio,
+                    openrouter_origin: self
+                        .is_openrouter()
+                        .then(|| openrouter::origin(&self.base_url))
+                        .flatten(),
+                },
             ));
         }
 
@@ -4484,6 +4490,82 @@ mod tests {
         let high_url = body(&ds_by_url, crate::model::ThinkingLevel::High);
         assert_eq!(high_url["thinking"]["type"], "enabled");
         assert_eq!(high_url["reasoning_effort"], "high");
+    }
+
+    #[test]
+    fn morse_preset_forwards_reasoning_effort_only_for_reasoning_models() {
+        let context = Context {
+            system_prompt: None,
+            messages: vec![Message::User(crate::model::UserMessage {
+                content: UserContent::Text("Solve it".to_string()),
+                timestamp: 0,
+            })]
+            .into(),
+            tools: Vec::<ToolDef>::new().into(),
+        };
+        let request = |provider: &OpenAIProvider, level| {
+            serde_json::to_value(provider.build_request(
+                &context,
+                &StreamOptions {
+                    thinking_level: Some(level),
+                    ..Default::default()
+                },
+            ))
+            .expect("serialize Morse request")
+        };
+
+        let morse = OpenAIProvider::new("moonshotai/kimi-k3.1-pro")
+            .with_provider_name("morse")
+            .with_base_url("https://inference.trymorse.ai/v1")
+            .with_reasoning(true);
+        for (level, expected_effort) in [
+            (ThinkingLevel::Off, None),
+            (ThinkingLevel::Minimal, Some("minimal")),
+            (ThinkingLevel::Low, Some("low")),
+            (ThinkingLevel::High, Some("high")),
+            (ThinkingLevel::Max, Some("max")),
+        ] {
+            let body = request(&morse, level);
+            assert_eq!(
+                body.get("reasoning_effort")
+                    .and_then(serde_json::Value::as_str),
+                expected_effort,
+                "Morse must use the plain effort field at {level:?}"
+            );
+            assert!(body.get("thinking").is_none());
+            assert!(body.get("reasoning").is_none());
+        }
+
+        // Neither the hostname alone nor a provider preset can grant reasoning
+        // to an explicitly non-reasoning model.
+        let unrelated = OpenAIProvider::new("some-model")
+            .with_provider_name("custom")
+            .with_base_url("https://inference.trymorse.ai/v1")
+            .with_reasoning(true);
+        assert!(
+            request(&unrelated, ThinkingLevel::High)
+                .get("reasoning_effort")
+                .is_none()
+        );
+        let not_reasoning = OpenAIProvider::new("some-model")
+            .with_provider_name("morse")
+            .with_reasoning(false);
+        assert!(
+            request(&not_reasoning, ThinkingLevel::High)
+                .get("reasoning_effort")
+                .is_none()
+        );
+
+        // A configured provider/model capability opt-out wins over the preset.
+        let disabled = morse.with_compat(Some(CompatConfig {
+            supports_reasoning_effort: Some(false),
+            ..Default::default()
+        }));
+        assert!(
+            request(&disabled, ThinkingLevel::High)
+                .get("reasoning_effort")
+                .is_none()
+        );
     }
 
     #[test]

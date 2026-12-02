@@ -452,6 +452,8 @@ fn live_state(
         mcp: Some(Arc::clone(&mcp)),
         available_models: Vec::new(),
         config: Arc::new(crate::config::Config::default()),
+        plan_auto_approve: false,
+        plan_models: crate::acp::planning::ModelRoles::default(),
         global_dir: root.into(),
     }));
     (id, state, mcp)

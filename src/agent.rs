@@ -70,6 +70,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
+mod background_tools;
 mod sampling;
 
 const MIN_COMPATIBLE_TOOL_PARALLELISM: usize = 8;
@@ -2311,6 +2312,13 @@ pub struct Agent {
     /// Extension compaction cannot borrow the running Agent. Its shared
     /// snapshot is refreshed at each successful vault update and Session reset.
     compaction_privacy_state: Arc<StdMutex<compaction::CompactionPrivacy>>,
+
+    /// Only this Agent owns the lifetime of exported tool dispatchers. Jobs
+    /// retain weak, revocable leases and receive fresh privacy publications.
+    background_tools: Arc<background_tools::Owner>,
+    /// Private dispatch views reuse the ordinary executor under this lease;
+    /// they never own a conversation or extend the parent Agent's lifetime.
+    background_dispatch: Option<background_tools::DispatchLease>,
 }
 
 /// Restore temporary keyword settings even if an in-flight run is dropped.
@@ -2452,16 +2460,26 @@ impl Agent {
             || Arc::clone(&provider),
             |budget| crate::provider::guard_with_cost_budget(Arc::clone(&provider), budget.clone()),
         );
+        let registry = tools.snapshot();
+        registry.cost_scope().set(config.cost_budget.clone());
+        registry
+            .model_scope()
+            .set(provider.name(), provider.model_id());
+        Self::with_unbound_tools(provider, tools, config)
+    }
+
+    /// Build private executor state without publishing model/cost identities
+    /// into a live registry. Owned tool dispatch must not rebind its parent.
+    fn with_unbound_tools(
+        provider: Arc<dyn Provider>,
+        tools: crate::tools::SharedToolRegistry,
+        config: AgentConfig,
+    ) -> Self {
         let keyword_max_thinking_level = config
             .stream_options
             .thinking_level
             .unwrap_or(crate::model::ThinkingLevel::Off);
-        let registry = tools.snapshot();
-        registry.cost_scope().set(config.cost_budget.clone());
-        let job_session_scope = registry.job_session_scope();
-        registry
-            .model_scope()
-            .set(provider.name(), provider.model_id());
+        let job_session_scope = tools.snapshot().job_session_scope();
         let compaction_privacy_state = Arc::new(StdMutex::new(
             compaction::CompactionPrivacy::from_settings(config.secrets.as_ref()),
         ));
@@ -2517,6 +2535,8 @@ impl Agent {
             keyword_thinking_change: None,
             secrets_vault: crate::secrets::SecretVault::default(),
             compaction_privacy_state,
+            background_tools: Arc::new(background_tools::Owner::default()),
+            background_dispatch: None,
         }
     }
 
@@ -2611,6 +2631,7 @@ impl Agent {
     /// placeholder recover data that the new Session never observed. Plan
     /// state is shared with the submit-plan tool and must be reset in place.
     pub fn reset_session_scoped_state(&mut self, plan_mode: crate::plan::PlanMode) {
+        self.background_tools.revoke();
         self.secrets_vault = crate::secrets::SecretVault::default();
         self.refresh_compaction_privacy();
         self.plan_state.reset_for_session(plan_mode);
@@ -3013,6 +3034,7 @@ impl Agent {
     /// Rebind only for an explicitly selected new/different session. Model
     /// switches, retries, forks and history navigation keep the same handle.
     pub fn set_cost_budget(&mut self, budget: Option<crate::cost::CostBudget>) {
+        self.background_tools.revoke();
         self.config.cost_budget = budget.clone();
         self.tools.snapshot().cost_scope().set(budget);
         let provider = self
@@ -3193,6 +3215,7 @@ impl Agent {
     /// only created once the registry exists — so this mirrors
     /// [`Self::extend_tools`]' post-construction shape.
     pub fn set_tool_approval(&mut self, handler: Option<ToolApprovalHandler>) {
+        self.background_tools.revoke();
         self.config.tool_approval = handler;
     }
 
@@ -5354,7 +5377,10 @@ impl Agent {
         if self.message_queue.has_job_follow_up() {
             return;
         }
-        let Ok(hub) = self.job_session_scope.agent_hub_for_session(&owner_session_id) else {
+        let Ok(hub) = self
+            .job_session_scope
+            .agent_hub_for_session(&owner_session_id)
+        else {
             return;
         };
         for (hub_registry, notice) in
@@ -5502,6 +5528,7 @@ impl Agent {
                 .stream_rule_coordinator
                 .process_chunk(delta, StreamChannel::Thinking),
             StreamEvent::Start { partial } => self.check_stream_rule_snapshot(partial),
+            StreamEvent::Snapshot { partial, .. } => self.check_stream_rule_snapshot(partial),
             StreamEvent::Done { reason, message }
                 if !matches!(
                     reason,
@@ -5868,6 +5895,7 @@ impl Agent {
             if let Some((rule, retry)) = self.stream_rule_interruption(&event) {
                 let partial = match &event {
                     StreamEvent::Start { partial } => Some(partial),
+                    StreamEvent::Snapshot { partial, .. } => Some(partial.as_ref()),
                     StreamEvent::Done { message, .. } => Some(message),
                     _ if added_partial => match self.messages.last() {
                         Some(Message::Assistant(message)) => Some(message.as_ref()),
@@ -5887,6 +5915,27 @@ impl Agent {
             }
 
             match event {
+                StreamEvent::Snapshot { partial, update } => {
+                    saw_tool_call |= partial
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolCall(_)));
+                    // The provider already owns the cumulative reconstruction.
+                    // Applying the indexed delta again would duplicate text and
+                    // discard skipped blocks, signatures, or tool arguments.
+                    tool_call_raw_args.clear();
+                    self.update_partial_message(Arc::clone(&partial), &mut added_partial);
+                    if !sent_start {
+                        on_event(AgentEvent::MessageStart {
+                            message: Message::Assistant(Arc::clone(&partial)),
+                        });
+                        sent_start = true;
+                    }
+                    on_event(AgentEvent::MessageUpdate {
+                        message: Message::Assistant(Arc::clone(&partial)),
+                        assistant_message_event: update.into_assistant_event(partial),
+                    });
+                }
                 StreamEvent::Start { partial } => {
                     saw_tool_call |= partial
                         .content
@@ -6854,6 +6903,9 @@ impl Agent {
     }
 
     async fn check_invocation_session(&self, expected: Option<&str>) -> Result<()> {
+        if let Some(dispatch) = &self.background_dispatch {
+            dispatch.check()?;
+        }
         if let Some(expected) = expected {
             crate::agent_cx::AgentCx::for_current_or_request()
                 .checkpoint()
@@ -6870,6 +6922,9 @@ impl Agent {
                     "EVAL_SESSION_CHANGED: nested tool no longer owns the current session",
                 ));
             }
+        }
+        if let Some(dispatch) = &self.background_dispatch {
+            dispatch.check()?;
         }
         Ok(())
     }
@@ -7071,8 +7126,8 @@ impl Agent {
         {
             return Ok(tool_call);
         }
-        tool_call.arguments =
-            crate::secrets::restore_inbound_json(&tool_call.arguments, &self.secrets_vault)?;
+        let vault = self.tool_privacy_vault()?;
+        tool_call.arguments = crate::secrets::restore_inbound_json(&tool_call.arguments, &vault)?;
         Ok(tool_call)
     }
 
@@ -7157,6 +7212,7 @@ impl Agent {
     }
 
     fn refresh_compaction_privacy(&self) {
+        self.background_tools.publish_vault(&self.secrets_vault);
         if let Ok(mut privacy) = self.compaction_privacy_state.lock() {
             *privacy = self.compaction_privacy();
         }
@@ -7172,16 +7228,20 @@ impl Agent {
         parts: &[&str],
         privacy: &crate::text_completion::AuxiliaryPrivacy,
     ) -> Result<Vec<String>> {
-        crate::text_completion::redact_inputs_with_vault(parts, privacy, &self.secrets_vault)
+        let vault = self.tool_privacy_vault()?;
+        crate::text_completion::redact_inputs_with_vault(parts, privacy, &vault)
     }
 
     pub(crate) fn auxiliary_privacy_snapshot(
         &self,
     ) -> crate::text_completion::AuxiliaryPrivacySnapshot {
-        crate::text_completion::AuxiliaryPrivacySnapshot::with_vault(
-            crate::text_completion::AuxiliaryPrivacy::from_settings(self.secrets_settings()),
-            &self.secrets_vault,
-        )
+        match self.tool_privacy_vault() {
+            Ok(vault) => crate::text_completion::AuxiliaryPrivacySnapshot::with_vault(
+                crate::text_completion::AuxiliaryPrivacy::from_settings(self.secrets_settings()),
+                &vault,
+            ),
+            Err(_) => crate::text_completion::AuxiliaryPrivacySnapshot::unavailable(),
+        }
     }
 
     /// Export hygiene (bd-cv653.7.9): mask known secret values in arbitrary
@@ -7684,14 +7744,15 @@ impl Agent {
         let tool_args = progress_vault.as_ref().map_or_else(
             || event_call.arguments.clone(),
             |vault| {
-                crate::secrets::mask_known_json(&event_call.arguments, vault)
-                    .unwrap_or_else(|error| {
+                crate::secrets::mask_known_json(&event_call.arguments, vault).unwrap_or_else(
+                    |error| {
                         json!({
                             "schema": crate::secrets::SECRETS_SCHEMA,
                             "argumentsOmitted": true,
                             "reason": error.to_string(),
                         })
-                    })
+                    },
+                )
             },
         );
         Box::new(move |update: ToolUpdate| {
@@ -7752,14 +7813,7 @@ impl Agent {
             self.project_auxiliary_inputs(parts, &privacy)
         };
         let host = AgentToolInvocationHost::new(self, on_event);
-        let snapshot_privacy = || {
-            crate::text_completion::AuxiliaryPrivacySnapshot::with_vault(
-                crate::text_completion::AuxiliaryPrivacy::from_settings(
-                    self.config.secrets.as_ref(),
-                ),
-                &self.secrets_vault,
-            )
-        };
+        let snapshot_privacy = || self.auxiliary_privacy_snapshot();
         // Nested calls may capture a read-only privacy snapshot but never
         // renew eval's tool-call authority or acquire its kernel recursively.
         let context = crate::tools::ToolInvocationContext {
@@ -8014,6 +8068,9 @@ impl<'a> AgentToolInvocationHost<'a> {
     }
 
     async fn check_session(&self, expected: &str) -> Result<()> {
+        if let Some(dispatch) = &self.agent.background_dispatch {
+            dispatch.check()?;
+        }
         if self.revoked.load(Ordering::Acquire) {
             return Err(Error::tool(
                 "eval",
@@ -8038,6 +8095,9 @@ impl<'a> AgentToolInvocationHost<'a> {
                 "eval",
                 "EVAL_SESSION_CHANGED: invocation host cannot follow a session switch",
             ));
+        }
+        if let Some(dispatch) = &self.agent.background_dispatch {
+            dispatch.check()?;
         }
         Ok(())
     }
@@ -8077,6 +8137,14 @@ impl Drop for NestedToolEvent {
 
 #[async_trait]
 impl crate::tools::ToolInvocationHost for AgentToolInvocationHost<'_> {
+    async fn background_host(
+        &self,
+        expected_session: &str,
+    ) -> Result<Arc<dyn crate::tools::ToolInvocationHost>> {
+        self.check_session(expected_session).await?;
+        background_tools::export(self.agent, Arc::clone(&self.on_event), expected_session)
+    }
+
     fn sampling_model(&self) -> Result<crate::tools::ToolSamplingModel> {
         sampling::model(self)
     }
@@ -8282,6 +8350,7 @@ impl SessionEditSnapshot {
 struct CompactionInstallGuard {
     origin: Option<CompactionOrigin>,
     require_policy_fit: bool,
+    abort: Option<AbortSignal>,
 }
 
 /// An acknowledged source stays active across turns, but neither a new account
@@ -8411,9 +8480,11 @@ pub(crate) fn append_advisor_input_reset(
 /// One host-visible turn can contain a completed attempt plus advisor-driven
 /// continuations. Keep its terminal event until the final durable result;
 /// ordinary message/tool events and native extension lifecycle still stream.
+/// This boundary applies even when no advisor is configured: a completed
+/// provider response does not acknowledge the later Session or cost save.
 struct AdvisorTurn {
     on_event: AgentEventHandler,
-    terminal: Option<Arc<StdMutex<Option<AgentEvent>>>>,
+    terminal: Arc<StdMutex<Option<AgentEvent>>>,
     unpersisted_tool_effects: Arc<AtomicBool>,
     admission: ProviderAdmissionGate,
     cost_budget: Option<crate::cost::CostBudget>,
@@ -8425,10 +8496,7 @@ impl AdvisorTurn {
     fn new(session: &AgentSession, on_event: AgentEventHandler) -> Self {
         Self {
             on_event,
-            terminal: session
-                .advisor
-                .as_ref()
-                .map(|_| Arc::new(StdMutex::new(None))),
+            terminal: Arc::new(StdMutex::new(None)),
             unpersisted_tool_effects: Arc::clone(&session.agent.unpersisted_tool_effects),
             admission: session.provider_admission.clone(),
             cost_budget: session.agent.cost_budget().cloned(),
@@ -8444,10 +8512,7 @@ impl AdvisorTurn {
     }
 
     fn event_handler(&self) -> AgentEventHandler {
-        let Some(terminal) = &self.terminal else {
-            return Arc::clone(&self.on_event);
-        };
-        let terminal = Arc::clone(terminal);
+        let terminal = Arc::clone(&self.terminal);
         let on_event = Arc::clone(&self.on_event);
         Arc::new(move |event| {
             if let AgentEvent::AgentEnd {
@@ -8501,19 +8566,18 @@ impl AdvisorTurn {
     }
 
     fn finish(self, result: Result<AssistantMessage>) -> Result<AssistantMessage> {
-        if let Some(terminal) = &self.terminal {
-            let held = terminal
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(mut event) = held {
-                if let Err(failure) = &result
-                    && let AgentEvent::AgentEnd { error, .. } = &mut event
-                {
-                    *error = Some(failure.to_string());
-                }
-                (self.on_event)(event);
+        let held = self
+            .terminal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut event) = held {
+            if let Err(failure) = &result
+                && let AgentEvent::AgentEnd { error, .. } = &mut event
+            {
+                *error = Some(failure.to_string());
             }
+            (self.on_event)(event);
         }
         result
     }
@@ -8536,10 +8600,8 @@ impl Drop for AdvisorTurn {
                 budget.quarantine(message);
             }
         }
-        let Some(terminal) = &self.terminal else {
-            return;
-        };
-        let held = terminal
+        let held = self
+            .terminal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
@@ -8552,7 +8614,8 @@ impl Drop for AdvisorTurn {
         }
         if let Some(mut event) = held {
             // The native attempt already produced this terminal, but its
-            // owning future was abandoned during review or publication.
+            // owning future was abandoned during persistence, review, or
+            // publication.
             if let AgentEvent::AgentEnd { error, .. } = &mut event {
                 error.get_or_insert_with(|| "Aborted".to_string());
             }
@@ -9638,6 +9701,14 @@ impl ExtensionHostActions for AgentSessionHostActions {
 
         while let Some(event) = events.next().await {
             match event.map_err(|err| Error::provider(provider_name.clone(), err.to_string()))? {
+                StreamEvent::Snapshot { partial, .. } => {
+                    streamed_text.clear();
+                    for block in &partial.content {
+                        if let ContentBlock::Text(text) = block {
+                            streamed_text.push_str(&text.text);
+                        }
+                    }
+                }
                 StreamEvent::TextDelta { delta, .. } => streamed_text.push_str(&delta),
                 StreamEvent::TextEnd { content, .. } => {
                     streamed_text.push_str(&content);
@@ -11689,7 +11760,11 @@ mod extensions_integration_tests {
                     assert_eq!(details["schema"], TOOL_CANCELLATION_SCHEMA_V1);
                     assert_eq!(
                         details["reason"],
-                        if cancel_owner { "owner_cancellation" } else { "abort_signal" }
+                        if cancel_owner {
+                            "owner_cancellation"
+                        } else {
+                            "abort_signal"
+                        }
                     );
                 }
             }
@@ -12379,7 +12454,10 @@ mod extensions_integration_tests {
             input: Value,
             on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
         ) -> Result<ToolOutput> {
-            self.observed.lock().expect("invocations").push(input.clone());
+            self.observed
+                .lock()
+                .expect("invocations")
+                .push(input.clone());
             let token = input.get("token").and_then(Value::as_str).unwrap_or("");
             let mut text = format!("progress:{token}");
             let mut details = Some(json!({
@@ -12476,7 +12554,12 @@ mod extensions_integration_tests {
                         let arguments = json!({ "token": visible, "fail": fail });
                         let call = ToolCall {
                             id: format!("progress-{}", root.path().display()),
-                            name: if via_dispatcher { "xdev" } else { "progress_artifact" }.into(),
+                            name: if via_dispatcher {
+                                "xdev"
+                            } else {
+                                "progress_artifact"
+                            }
+                            .into(),
                             arguments: if via_dispatcher {
                                 json!({
                                     "action": "run",
@@ -12526,7 +12609,10 @@ mod extensions_integration_tests {
                         let (id, name, args, partial) = &updates[0];
                         assert_eq!(id, &call.id);
                         assert_eq!(name, &call.name);
-                        assert_eq!(args, &call.arguments, "restored secrets must not enter events");
+                        assert_eq!(
+                            args, &call.arguments,
+                            "restored secrets must not enter events"
+                        );
                         assert!(nested_parallel_output_text(partial).contains(&visible));
                         let details = partial.details.as_ref().expect("progress details");
                         let payload = if via_dispatcher {
@@ -12637,8 +12723,7 @@ mod extensions_integration_tests {
             let root = tempfile::tempdir().expect("workspace");
             let target_calls = Arc::new(StdMutex::new(Vec::new()));
             let custom_calls = Arc::new(StdMutex::new(Vec::new()));
-            let mut registry =
-                streaming_discovery_registry(root.path(), Arc::clone(&target_calls));
+            let mut registry = streaming_discovery_registry(root.path(), Arc::clone(&target_calls));
             assert!(registry.has_generated_dispatcher());
             registry.push(Box::new(StreamingArtifactTool {
                 name: "xdev",
@@ -15484,7 +15569,7 @@ mod extensions_integration_tests {
                         .await
                         .map(|_| ())
                 } else {
-                    agent_session.maybe_compact(on_event).await
+                    agent_session.maybe_compact(on_event, None).await
                 };
                 let error = outcome.expect_err("automatic policy rejects extension replacement");
                 assert!(
@@ -16695,6 +16780,7 @@ mod extensions_integration_tests {
             let extension_session = AgentExtensionSession {
                 handle: SessionHandle(Arc::clone(&session)),
                 model_catalog: ExtensionModelCatalog::new(extension_session_model_state()),
+                plan_state: crate::plan::PlanState::new(),
                 session_action_admission: SessionActionAdmissionGate::default(),
                 is_streaming: Arc::new(AtomicBool::new(true)),
                 is_compacting: Arc::new(AtomicBool::new(true)),
@@ -16757,6 +16843,7 @@ mod extensions_integration_tests {
             let extension_session = AgentExtensionSession {
                 handle: SessionHandle(Arc::clone(&session)),
                 model_catalog: ExtensionModelCatalog::new(extension_session_model_state()),
+                plan_state: crate::plan::PlanState::new(),
                 session_action_admission: SessionActionAdmissionGate::default(),
                 is_streaming: Arc::new(AtomicBool::new(false)),
                 is_compacting: Arc::new(AtomicBool::new(false)),
@@ -16791,6 +16878,7 @@ mod extensions_integration_tests {
             let extension_session = AgentExtensionSession {
                 handle: SessionHandle(Arc::clone(&session)),
                 model_catalog: ExtensionModelCatalog::new(extension_session_model_state()),
+                plan_state: crate::plan::PlanState::new(),
                 session_action_admission: session_action_admission.clone(),
                 is_streaming: Arc::new(AtomicBool::new(false)),
                 is_compacting: Arc::new(AtomicBool::new(false)),
@@ -18812,7 +18900,7 @@ mod extensions_integration_tests {
 #[cfg(test)]
 mod abort_tests {
     use super::*;
-    use crate::session::Session;
+    use crate::session::{Session, SessionMessage};
     use crate::tools::{Tool, ToolOutput, ToolRegistry, ToolUpdate};
     use asupersync::runtime::RuntimeBuilder;
     use async_trait::async_trait;
@@ -20197,6 +20285,395 @@ mod abort_tests {
                 .expect("run_text_with_abort");
             assert_eq!(message.stop_reason, StopReason::Aborted);
             assert_eq!(calls.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum CompactionCancellationRequest {
+        Text,
+        Content,
+        Custom,
+        Manual,
+        Handoff,
+        Overflow,
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn cancelled_compaction_hook_preserves_source(
+        request: CompactionCancellationRequest,
+        return_after_abort: bool,
+    ) {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("compaction workspace");
+            let entry = directory.path().join("compaction-cancel.mjs");
+            std::fs::write(
+                &entry,
+                r"
+                export default function(pi) {
+                    pi.on('session_before_compact', async (event) => {
+                        await pi.tool('read', {});
+                        return { compaction: {
+                            summary: 'late replacement must not be installed',
+                            firstKeptEntryId: event.preparation.firstKeptEntryId,
+                            tokensBefore: event.preparation.tokensBefore
+                        }};
+                    });
+                }
+                ",
+            )
+            .expect("write compaction cancellation extension");
+
+            let mut stored = Session::create_with_dir(Some(directory.path().to_path_buf()));
+            stored.header.provider = Some("test-provider".to_string());
+            stored.header.model_id = Some("test-model".to_string());
+            stored.header.thinking_level = Some("off".to_string());
+            stored.append_message(SessionMessage::User {
+                content: UserContent::Text("old request".to_string()),
+                timestamp: Some(0),
+            });
+            stored.append_message(SessionMessage::Assistant {
+                message: AssistantMessage {
+                    content: vec![ContentBlock::Text(TextContent::new(
+                        "old archive context ".repeat(128),
+                    ))],
+                    provider: "test-provider".to_string(),
+                    model: "test-model".to_string(),
+                    usage: Usage {
+                        total_tokens: 80_000,
+                        ..Usage::default()
+                    },
+                    ..AssistantMessage::default()
+                },
+            });
+            stored.append_message(SessionMessage::User {
+                content: UserContent::Text("retained recent turn".to_string()),
+                timestamp: Some(0),
+            });
+            stored.save().await.expect("save original transcript");
+            let path = stored.path.clone().expect("saved path");
+            let history = stored.to_messages_for_current_path();
+            let store = Arc::new(Mutex::new(stored));
+            let (abort_handle, abort_signal) = AbortHandle::new();
+            let entered = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut agent = Agent::new(
+                Arc::new(CountingProvider {
+                    calls: Arc::clone(&calls),
+                }),
+                ToolRegistry::from_tools(vec![Box::new(StartupAbortTool {
+                    abort: abort_handle,
+                    return_after_abort,
+                    entered: Arc::clone(&entered),
+                    dropped: Arc::clone(&dropped),
+                })]),
+                AgentConfig {
+                    system_prompt: Some("base-system".to_string()),
+                    ..AgentConfig::default()
+                },
+            );
+            agent.replace_messages(history.clone());
+            let mut session = AgentSession::new(
+                agent,
+                Arc::clone(&store),
+                true,
+                ResolvedCompactionSettings {
+                    enabled: true,
+                    threshold_tokens: Some(2_000),
+                    keep_recent_tokens: 1,
+                    ..ResolvedCompactionSettings::default()
+                },
+            );
+            let mut policy = ExtensionPolicy::default();
+            policy.default_caps.push("tool".to_string());
+            session
+                .enable_extensions_with_policy(
+                    &[],
+                    directory.path(),
+                    None,
+                    &[entry],
+                    Some(policy),
+                    Some(RepairPolicyMode::Off),
+                    None,
+                    ExtensionHostConfiguration::default(),
+                )
+                .await
+                .expect("enable compaction extension");
+            let manager = session
+                .extensions
+                .as_ref()
+                .expect("extensions")
+                .manager()
+                .clone();
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let source =
+                SessionEditSnapshot::capture(&store.lock(cx.cx()).await.expect("source session"))
+                    .expect("source snapshot");
+            let saved = std::fs::read(&path).expect("saved source");
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let captured = Arc::clone(&events);
+            let on_event = move |event| captured.lock().expect("events").push(event);
+            let run = async {
+                match request {
+                    CompactionCancellationRequest::Text => session
+                        .run_text_with_abort(
+                            "new prompt must not continue".to_string(),
+                            Some(abort_signal),
+                            on_event,
+                        )
+                        .await
+                        .map(|_| ()),
+                    CompactionCancellationRequest::Content => session
+                        .run_with_content_with_abort(
+                            vec![ContentBlock::Text(TextContent::new(
+                                "new content must not continue",
+                            ))],
+                            Some(abort_signal),
+                            on_event,
+                        )
+                        .await
+                        .map(|_| ()),
+                    CompactionCancellationRequest::Custom => session
+                        .run_custom_message_with_abort(
+                            Message::Custom(CustomMessage {
+                                custom_type: "cancelled-compaction-note".to_string(),
+                                content: "new custom prompt must not continue".to_string(),
+                                display: true,
+                                details: None,
+                                timestamp: 0,
+                            }),
+                            Some(abort_signal),
+                            on_event,
+                        )
+                        .await
+                        .map(|_| ()),
+                    CompactionCancellationRequest::Manual => session
+                        .compact_now_with_abort(None, &abort_signal, on_event)
+                        .await
+                        .map(|_| ()),
+                    CompactionCancellationRequest::Handoff => {
+                        session
+                            .handoff_now("continue carefully", &abort_signal, on_event)
+                            .await
+                    }
+                    CompactionCancellationRequest::Overflow => session
+                        .compact_after_context_overflow(&abort_signal, on_event)
+                        .await
+                        .map(|_| ()),
+                }
+            };
+            let result = asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                run,
+            )
+            .await
+            .expect("cancellation must release the compaction hook");
+            assert!(matches!(result, Err(Error::Aborted)));
+            assert_eq!(entered.load(Ordering::SeqCst), 1);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!session.compaction_worker.has_pending());
+            assert!(!session.extensions_is_compacting.load(Ordering::SeqCst));
+            assert!(!session.extensions_turn_active.load(Ordering::SeqCst));
+            assert_eq!(
+                serde_json::to_value(session.agent.messages()).expect("current history"),
+                serde_json::to_value(&history).expect("original history")
+            );
+            assert_eq!(session.agent.system_prompt(), Some("base-system"));
+            session
+                .ensure_provider_reentry_allowed()
+                .expect("cancelled preparation must not quarantine the session");
+            let current = store.lock(cx.cx()).await.expect("current session");
+            assert!(SessionEditSnapshot::capture(&current).expect("current snapshot") == source);
+            drop(current);
+            assert_eq!(
+                std::fs::read(&path).expect("unchanged durable source"),
+                saved
+            );
+
+            let runtime = manager.js_runtime().expect("extension runtime");
+            asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                runtime.get_registered_tools(),
+            )
+            .await
+            .expect("cancelled hook must release the extension actor")
+            .expect("actor barrier");
+            assert!(dropped.load(Ordering::SeqCst));
+            {
+                let events = events.lock().expect("captured events");
+                if matches!(request, CompactionCancellationRequest::Manual) {
+                    assert!(matches!(
+                        events.as_slice(),
+                        [
+                            AgentEvent::ManualCompactionStart { .. },
+                            AgentEvent::ManualCompactionEnd {
+                                result: None,
+                                aborted: true,
+                                ..
+                            }
+                        ]
+                    ));
+                } else {
+                    assert!(matches!(
+                        events.as_slice(),
+                        [
+                            AgentEvent::AutoCompactionStart { .. },
+                            AgentEvent::AutoCompactionEnd {
+                                result: None,
+                                aborted: true,
+                                will_retry: false,
+                                ..
+                            }
+                        ]
+                    ));
+                }
+            }
+            assert!(manager.shutdown(Duration::from_secs(5)).await);
+        });
+    }
+
+    #[test]
+    fn automatic_compaction_cancellation_retires_hooks_before_prompt_or_summary_dispatch() {
+        for request in [
+            CompactionCancellationRequest::Text,
+            CompactionCancellationRequest::Content,
+            CompactionCancellationRequest::Custom,
+        ] {
+            for return_after_abort in [false, true] {
+                cancelled_compaction_hook_preserves_source(request, return_after_abort);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_and_overflow_compaction_cancellation_retires_pending_or_late_hooks() {
+        for request in [
+            CompactionCancellationRequest::Manual,
+            CompactionCancellationRequest::Handoff,
+            CompactionCancellationRequest::Overflow,
+        ] {
+            for return_after_abort in [false, true] {
+                cancelled_compaction_hook_preserves_source(request, return_after_abort);
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn late_automatic_compaction_abort_keeps_durable_summary_and_stops_foreground_prompt() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("session directory");
+            let mut original = Session::create_with_dir(Some(directory.path().to_path_buf()));
+            original.header.provider = Some("test-provider".to_string());
+            original.header.model_id = Some("test-model".to_string());
+            for index in 0..6 {
+                original.append_message(SessionMessage::User {
+                    content: UserContent::Text(format!(
+                        "archived turn {index}: {}",
+                        "x".repeat(300)
+                    )),
+                    timestamp: Some(0),
+                });
+            }
+            original.save().await.expect("save original transcript");
+            let path = original.path.clone().expect("saved transcript path");
+            let store = Arc::new(Mutex::new(original));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut session = AgentSession::new(
+                Agent::new(
+                    Arc::new(CountingProvider {
+                        calls: Arc::clone(&calls),
+                    }),
+                    ToolRegistry::new(&[], directory.path(), None),
+                    AgentConfig::default(),
+                ),
+                Arc::clone(&store),
+                true,
+                ResolvedCompactionSettings {
+                    enabled: true,
+                    context_window_tokens: 100,
+                    reserve_tokens: 10,
+                    keep_recent_tokens: 30,
+                    ..ResolvedCompactionSettings::default()
+                },
+            );
+            session
+                .compaction_worker
+                .set_attempt_count_for_test(u32::MAX);
+            let (abort, signal) = AbortHandle::new();
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let captured = Arc::clone(&events);
+            let result = asupersync::time::timeout(
+                asupersync::time::wall_now(),
+                Duration::from_secs(5),
+                session.run_text_with_abort(
+                    "new prompt after cancelled maintenance".to_string(),
+                    Some(signal),
+                    move |event| {
+                        if matches!(
+                            &event,
+                            AgentEvent::AutoCompactionEnd {
+                                result: Some(_),
+                                ..
+                            }
+                        ) {
+                            abort.abort();
+                        }
+                        captured.lock().expect("events").push(event);
+                    },
+                ),
+            )
+            .await
+            .expect("finish the admitted save before returning cancellation");
+            assert!(matches!(result, Err(Error::Aborted)));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(!session.extensions_is_compacting.load(Ordering::SeqCst));
+            assert!(!session.extensions_turn_active.load(Ordering::SeqCst));
+            session
+                .ensure_provider_reentry_allowed()
+                .expect("accepted maintenance must leave the session usable");
+            let reopened = Session::open(path.to_str().expect("UTF-8 path"))
+                .await
+                .expect("reopen accepted compaction");
+            let installed = reopened
+                .entries_for_current_path()
+                .into_iter()
+                .find_map(|entry| match entry {
+                    crate::session::SessionEntry::Compaction(entry) => Some(entry),
+                    _ => None,
+                })
+                .expect("late cancellation must keep the durable summary");
+            assert!(installed.summary.contains("deterministic fallback"));
+            let durable_history =
+                serde_json::to_value(reopened.to_messages_for_current_path()).expect("history");
+            assert!(
+                !durable_history
+                    .to_string()
+                    .contains("new prompt after cancelled maintenance")
+            );
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let live = store.lock(cx.cx()).await.expect("live session");
+            assert_eq!(
+                serde_json::to_value(live.to_messages_for_current_path()).expect("live history"),
+                durable_history
+            );
+            drop(live);
+            assert!(matches!(
+                events.lock().expect("completed maintenance").as_slice(),
+                [
+                    AgentEvent::AutoCompactionStart { .. },
+                    AgentEvent::AutoCompactionEnd {
+                        result: Some(_),
+                        aborted: false,
+                        will_retry: false,
+                        ..
+                    }
+                ]
+            ));
         });
     }
 
@@ -21586,6 +22063,283 @@ mod turn_event_tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum NativeTerminalEntry {
+        Text,
+        Content,
+        Continue,
+        Custom,
+    }
+
+    async fn terminal_test_session(cwd: &Path, saving: bool) -> AgentSession {
+        let mut stored = if saving {
+            Session::create_with_dir(Some(cwd.join("sessions")))
+        } else {
+            Session::in_memory()
+        };
+        stored.set_autosave_durability_mode(crate::session::AutosaveDurabilityMode::Strict);
+        // Continuation must have an accepted request to resume. The other
+        // entrypoints also retain this history, independently of their input.
+        stored.append_model_message(Message::User(UserMessage {
+            content: UserContent::Text("existing request".to_string()),
+            timestamp: 0,
+        }));
+        if saving {
+            stored.save().await.expect("save the existing request");
+        }
+        AgentSession::new(
+            Agent::new(
+                Arc::new(SingleShotProvider),
+                ToolRegistry::new(&[], cwd, None),
+                AgentConfig::default(),
+            ),
+            Arc::new(Mutex::new(stored)),
+            saving,
+            ResolvedCompactionSettings {
+                enabled: false,
+                ..ResolvedCompactionSettings::default()
+            },
+        )
+    }
+
+    async fn run_terminal_test_turn(
+        session: &mut AgentSession,
+        entry: NativeTerminalEntry,
+        on_event: AgentEventHandler,
+    ) -> Result<AssistantMessage> {
+        let on_event = move |event| on_event(event);
+        match entry {
+            NativeTerminalEntry::Text => session.run_text("request".to_string(), on_event).await,
+            NativeTerminalEntry::Content => {
+                session
+                    .run_with_content(
+                        vec![ContentBlock::Text(TextContent::new("request"))],
+                        on_event,
+                    )
+                    .await
+            }
+            NativeTerminalEntry::Continue => session.run_continue_with_abort(None, on_event).await,
+            NativeTerminalEntry::Custom => {
+                session
+                    .run_custom_message_with_abort(
+                        Message::Custom(CustomMessage {
+                            content: "extension request".to_string(),
+                            custom_type: "terminal-test".to_string(),
+                            display: true,
+                            details: None,
+                            timestamp: 0,
+                        }),
+                        None,
+                        on_event,
+                    )
+                    .await
+            }
+        }
+    }
+
+    fn disk_has_terminal_response(path: &Path) -> bool {
+        std::fs::read_to_string(path)
+            .expect("read the saved JSONL transcript")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("valid session row"))
+            .any(|row| {
+                row["type"] == "message"
+                    && row["message"]["role"] == "assistant"
+                    && row["message"]["content"][0]["text"] == "hello"
+            })
+    }
+
+    #[test]
+    fn native_agent_end_observes_the_completed_session_without_an_advisor() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for saving in [false, true] {
+                for entry in [
+                    NativeTerminalEntry::Text,
+                    NativeTerminalEntry::Content,
+                    NativeTerminalEntry::Continue,
+                    NativeTerminalEntry::Custom,
+                ] {
+                    let directory = tempfile::tempdir().expect("tempdir");
+                    let mut session = terminal_test_session(directory.path(), saving).await;
+                    assert!(session.advisor.is_none());
+                    let store = Arc::clone(&session.session);
+                    let events = Arc::new(StdMutex::new(Vec::new()));
+                    let observed = Arc::clone(&events);
+                    let on_event: AgentEventHandler = Arc::new(move |event| {
+                        if let AgentEvent::AgentEnd { error, .. } = &event {
+                            assert!(error.is_none(), "{entry:?}: {error:?}");
+                            let stored = store.try_lock().expect("terminal releases the store");
+                            assert!(
+                                stored.to_messages_for_current_path().iter().any(|message| {
+                                    matches!(
+                                        message,
+                                        Message::Assistant(message)
+                                            if matches!(message.content.as_slice(), [ContentBlock::Text(text)] if text.text == "hello")
+                                    )
+                                }),
+                                "{entry:?}: completion cannot precede the live transcript append"
+                            );
+                            if saving {
+                                assert!(
+                                    disk_has_terminal_response(stored.path.as_ref().unwrap()),
+                                    "{entry:?}: completion cannot precede its durable response"
+                                );
+                            }
+                        }
+                        observed.lock().unwrap().push(event);
+                    });
+                    let result = run_terminal_test_turn(&mut session, entry, on_event)
+                        .await
+                        .expect("completed native turn");
+                    assert_eq!(result.stop_reason, StopReason::Stop);
+                    let events = events.lock().unwrap();
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|event| matches!(event, AgentEvent::AgentEnd { .. }))
+                            .count(),
+                        1,
+                        "{entry:?}: exactly one terminal"
+                    );
+                    assert!(matches!(
+                        events.last(),
+                        Some(AgentEvent::AgentEnd { error: None, .. })
+                    ));
+                    assert!(events.iter().any(|event| matches!(
+                        event,
+                        AgentEvent::MessageEnd {
+                            message: Message::Assistant(_)
+                        }
+                    )));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn native_agent_end_reports_the_final_save_failure_for_every_entrypoint() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            for entry in [
+                NativeTerminalEntry::Text,
+                NativeTerminalEntry::Content,
+                NativeTerminalEntry::Continue,
+                NativeTerminalEntry::Custom,
+            ] {
+                let directory = tempfile::tempdir().expect("tempdir");
+                let blocked = directory.path().join("directory-not-session.jsonl");
+                std::fs::create_dir(&blocked).expect("blocked save destination");
+                let mut session = terminal_test_session(directory.path(), true).await;
+                let store = Arc::clone(&session.session);
+                let original_path = store.try_lock().unwrap().path.clone().unwrap();
+                let events = Arc::new(StdMutex::new(Vec::new()));
+                let observed = Arc::clone(&events);
+                let injected = Arc::new(AtomicBool::new(false));
+                let inject_once = Arc::clone(&injected);
+                let on_event: AgentEventHandler = Arc::new(move |event| {
+                    if matches!(
+                        &event,
+                        AgentEvent::MessageEnd { message: Message::Assistant(message) }
+                            if message.stop_reason == StopReason::Stop
+                    ) {
+                        assert!(!inject_once.swap(true, Ordering::SeqCst));
+                        // Real filesystem failure after provider completion,
+                        // before its final transcript transaction.
+                        store.try_lock().unwrap().path = Some(blocked.clone());
+                    }
+                    observed.lock().unwrap().push(event);
+                });
+                let error = run_terminal_test_turn(&mut session, entry, on_event)
+                    .await
+                    .expect_err("the final save must fail");
+                assert!(injected.load(Ordering::SeqCst));
+                assert!(error.is_session_persistence(), "{entry:?}: {error}");
+                assert!(!disk_has_terminal_response(&original_path));
+                {
+                    let events = events.lock().unwrap();
+                    assert_eq!(
+                        events
+                            .iter()
+                            .filter(|event| matches!(event, AgentEvent::AgentEnd { .. }))
+                            .count(),
+                        1,
+                        "{entry:?}: no premature or duplicate terminal"
+                    );
+                    assert!(matches!(
+                        events.last(),
+                        Some(AgentEvent::AgentEnd { error: Some(terminal), .. })
+                            if terminal == &error.to_string()
+                    ));
+                }
+                let again = session
+                    .run_text("must remain fenced".to_string(), |_| {
+                        panic!("failed durability must refuse admission before events")
+                    })
+                    .await
+                    .expect_err("native re-entry remains quarantined");
+                assert!(again.is_session_persistence());
+            }
+        });
+    }
+
+    #[test]
+    fn native_terminal_guard_preserves_drop_and_callback_panic_boundaries() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let session = terminal_test_session(directory.path(), false).await;
+            let events = Arc::new(StdMutex::new(Vec::new()));
+            let observed = Arc::clone(&events);
+            let turn = AdvisorTurn::new(
+                &session,
+                Arc::new(move |event| {
+                    observed.lock().unwrap().push(event);
+                }),
+            );
+            let terminal = AgentEvent::AgentEnd {
+                session_id: Arc::from("native-terminal"),
+                messages: vec![Message::assistant(assistant_message("hello"))],
+                error: None,
+            };
+            turn.event_handler()(terminal.clone());
+            assert!(
+                events.lock().unwrap().is_empty(),
+                "completion is still owned by the pending save"
+            );
+            drop(turn);
+            assert!(matches!(
+                events.lock().unwrap().as_slice(),
+                [AgentEvent::AgentEnd { error: Some(error), .. }] if error == "Aborted"
+            ));
+
+            let callbacks = Arc::new(AtomicUsize::new(0));
+            let calls = Arc::clone(&callbacks);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let turn = AdvisorTurn::new(
+                    &session,
+                    Arc::new(move |_| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        panic!("host callback failed");
+                    }),
+                );
+                turn.event_handler()(terminal);
+                // Unwind after the terminal is held, before it is published.
+                turn.event_handler()(AgentEvent::CostWarning {
+                    spent: 1.0,
+                    threshold: 1.0,
+                    message: "post-response accounting".to_string(),
+                });
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(
+                callbacks.load(Ordering::SeqCst),
+                1,
+                "drop must not call a panicking host again"
+            );
+        });
+    }
+
     struct PauseThenStopProvider {
         calls: AtomicUsize,
         pause_turns: usize,
@@ -22282,6 +23036,7 @@ mod turn_event_tests {
 struct AgentExtensionSession {
     handle: SessionHandle,
     model_catalog: ExtensionModelCatalog,
+    plan_state: crate::plan::PlanState,
     session_action_admission: SessionActionAdmissionGate,
     is_streaming: Arc<AtomicBool>,
     is_compacting: Arc<AtomicBool>,
@@ -22431,6 +23186,7 @@ impl crate::extensions::ExtensionSession for AgentExtensionSession {
             .await
             .map_err(|e| Error::session(format!("Failed to lock session: {e}")))?;
         catalog.select_resolved(&mut session, provider, model_id);
+        self.plan_state.retire_model_role_ownership();
         Ok(())
     }
 
@@ -22449,7 +23205,9 @@ impl crate::extensions::ExtensionSession for AgentExtensionSession {
             level,
             None,
         )
-        .await
+        .await?;
+        self.plan_state.retire_model_role_ownership();
+        Ok(())
     }
 
     async fn get_thinking_level(&self) -> Option<String> {
@@ -23678,11 +24436,24 @@ impl AgentSession {
             .stream_options()
             .thinking_level
             .unwrap_or_default();
+        self.set_provider_model_with_thinking(provider_id, model_id, current_thinking)
+            .await
+    }
+
+    /// Select a model and its requested reasoning level in one durable
+    /// transaction. Neither live setting changes unless the whole selection
+    /// can be prepared and saved; the destination model clamps the level.
+    pub async fn set_provider_model_with_thinking(
+        &mut self,
+        provider_id: &str,
+        model_id: &str,
+        thinking: crate::model::ThinkingLevel,
+    ) -> Result<()> {
         let admission = self.provider_admission.clone();
         self.set_provider_model_selection(
             provider_id,
             model_id,
-            current_thinking,
+            thinking,
             ProviderSwapAdmission::Gate(&admission),
             false,
             false,
@@ -23799,6 +24570,7 @@ impl AgentSession {
             &target.model,
             target.thinking.unwrap_or_default(),
             origin,
+            None,
         )
         .await
     }
@@ -23813,12 +24585,22 @@ impl AgentSession {
         model: &str,
         thinking: crate::model::ThinkingLevel,
         origin: &SessionActionOrigin,
+        plan_context: Option<&crate::plan::PlanContextOrigin>,
     ) -> Result<bool> {
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
         let admission = self.provider_admission.clone();
         let authority = admission.acquire_transition_authority(cx.cx()).await?;
         let session_actions = self.session_action_admission.clone();
         let _session_action = session_actions.acquire_origin(origin).await?;
+        // An explicit extension choice may have succeeded while provider or
+        // Session admission was pending, including a same-value choice that
+        // did not change the journal. Keep both permits through this check
+        // and the durable install so newer intent cannot be overwritten.
+        if plan_context
+            .is_some_and(|context| !self.agent.plan_state().accepts_context_origin(context))
+        {
+            return Ok(false);
+        }
         self.set_provider_model_selection(
             provider,
             model,
@@ -23959,6 +24741,9 @@ impl AgentSession {
         drop(session);
         self.install_prepared_model_selection(prepared);
         self.clear_provider_reentry_quarantine();
+        if !automatic {
+            self.agent.plan_state().retire_model_role_ownership();
+        }
         Ok(true)
     }
 
@@ -24115,12 +24900,22 @@ impl AgentSession {
     /// callable directly on an [`AgentSession`] (e.g. from the ACP transport,
     /// which holds an `AgentSession` rather than an SDK handle).
     pub async fn set_thinking_level(&mut self, level: crate::model::ThinkingLevel) -> Result<()> {
+        let origin = self.session_action_admission.capture_origin();
+        self.set_thinking_level_from_origin(level, &origin).await
+    }
+
+    /// Keep an admitted reasoning change bound to the Session that requested it.
+    pub(crate) async fn set_thinking_level_from_origin(
+        &mut self,
+        level: crate::model::ThinkingLevel,
+        origin: &SessionActionOrigin,
+    ) -> Result<()> {
         self.ensure_provider_reentry_allowed()?;
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
         let admission = self.provider_admission.clone();
         let authority = admission.acquire_transition_authority(cx.cx()).await?;
         let session_actions = self.session_action_admission.clone();
-        let _session_action = session_actions.acquire(cx.cx()).await?;
+        let _session_action = session_actions.acquire_origin(origin).await?;
         let save_enabled = self.save_enabled;
         let session_store = Arc::clone(&self.session);
         let mut session = OwnedMutexGuard::lock(session_store, cx.cx())
@@ -24176,6 +24971,7 @@ impl AgentSession {
         if changed {
             self.clear_provider_reentry_quarantine();
         }
+        self.agent.plan_state().retire_model_role_ownership();
         Ok(())
     }
 
@@ -25894,12 +26690,32 @@ impl AgentSession {
     /// **Phase 1** — apply a completed background compaction result (if any).
     /// **Phase 2** — if quotas allow and the session needs compaction, start a
     /// new background compaction task.
-    #[allow(clippy::too_many_lines)]
-    async fn maybe_compact(&mut self, on_event: AgentEventHandler) -> Result<()> {
-        if !self.compaction_settings.enabled {
+    async fn maybe_compact(
+        &mut self,
+        on_event: AgentEventHandler,
+        abort: Option<&AbortSignal>,
+    ) -> Result<()> {
+        if !self.compaction_settings.enabled || abort.is_some_and(AbortSignal::is_aborted) {
+            // An already-aborted foreground turn keeps its ordinary terminal
+            // message; it must not start maintenance on the way there.
             return Ok(());
         }
+        self.update_background_compaction(on_event, abort).await?;
+        // Every no-op and successful exit has the same foreground boundary,
+        // including cancellation delivered by a terminal progress callback.
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            Err(Error::Aborted)
+        } else {
+            Ok(())
+        }
+    }
 
+    #[allow(clippy::too_many_lines)]
+    async fn update_background_compaction(
+        &mut self,
+        on_event: AgentEventHandler,
+        abort: Option<&AbortSignal>,
+    ) -> Result<()> {
         // Phase 1: apply completed background result.
         if let Some((origin, outcome)) = self.compaction_worker.try_recv_bound().await {
             // Preserve legacy lifecycle semantics: isCompacting remains true
@@ -25919,7 +26735,17 @@ impl AgentSession {
                 },
             );
             let Some(origin) = origin else {
-                let current_origin = self.current_compaction_origin().await?;
+                let current_origin =
+                    await_session_preparation(abort, self.current_compaction_origin())
+                        .await
+                        .inspect_err(|err| {
+                            on_event(AgentEvent::AutoCompactionEnd {
+                                result: None,
+                                aborted: matches!(err, Error::Aborted),
+                                will_retry: false,
+                                error_message: Some(err.to_string()),
+                            });
+                        })?;
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
                     aborted: true,
@@ -25938,7 +26764,16 @@ impl AgentSession {
                 return Ok(());
             };
             let (origin_matches, current_origin) =
-                self.compaction_origin_matches_current(&origin).await?;
+                await_session_preparation(abort, self.compaction_origin_matches_current(&origin))
+                    .await
+                    .inspect_err(|err| {
+                        on_event(AgentEvent::AutoCompactionEnd {
+                            result: None,
+                            aborted: matches!(err, Error::Aborted),
+                            will_retry: false,
+                            error_message: Some(err.to_string()),
+                        });
+                    })?;
             if !origin_matches {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -25960,12 +26795,17 @@ impl AgentSession {
             match outcome {
                 Ok(result) => {
                     let cx = crate::agent_cx::AgentCx::for_current_or_request();
-                    let provider_admission = match self.provider_admission.acquire(cx.cx()).await {
+                    let provider_admission = match await_session_preparation(
+                        abort,
+                        self.provider_admission.acquire(cx.cx()),
+                    )
+                    .await
+                    {
                         Ok(provider_admission) => provider_admission,
                         Err(err) => {
                             on_event(AgentEvent::AutoCompactionEnd {
                                 result: None,
-                                aborted: false,
+                                aborted: matches!(err, Error::Aborted),
                                 will_retry: false,
                                 error_message: Some(err.to_string()),
                             });
@@ -25991,6 +26831,7 @@ impl AgentSession {
                         Some(CompactionInstallGuard {
                             origin: Some(origin),
                             require_policy_fit: self.compaction_settings.method_order.is_some(),
+                            abort: abort.cloned(),
                         }),
                     )
                     .await?;
@@ -26007,11 +26848,20 @@ impl AgentSession {
             }
         }
 
+        // A collected result may have completed its durable installation
+        // while the foreground caller cancelled. Keep that accepted result,
+        // but do not continue into another summary or prompt.
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return Err(Error::Aborted);
+        }
+
         // Phase 2: start new background compaction if quotas allow.
         if !self.compaction_worker.can_start() {
             // Failsafe: a quota-blocked worker must not let a catastrophically
             // oversized session grow without bound.
-            return self.force_local_compaction_if_oversized(on_event).await;
+            return self
+                .force_local_compaction_if_oversized(on_event, abort)
+                .await;
         }
 
         let active_provider = self.agent.provider();
@@ -26019,11 +26869,13 @@ impl AgentSession {
         let origin_model_id = active_provider.model_id().to_string();
         let (entries, preparation, origin) = {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let mut session = self
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let mut session = await_session_preparation(abort, async {
+                self.session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             session.ensure_entry_ids();
             let prepare = |session: &Session| {
                 let entries = session
@@ -26063,6 +26915,10 @@ impl AgentSession {
             (entries, prep, origin)
         };
 
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return Err(Error::Aborted);
+        }
+
         if let Some(prep) = preparation {
             let admission = self
                 .compaction_worker
@@ -26081,7 +26937,21 @@ impl AgentSession {
             });
             let compacting_guard = AtomicBoolGuard::activate(&self.extensions_is_compacting);
 
-            let before_outcome = self.dispatch_before_compact(&prep, &entries, None).await;
+            let before_outcome = match self
+                .dispatch_before_compact(&prep, &entries, None, abort)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    on_event(AgentEvent::AutoCompactionEnd {
+                        result: None,
+                        aborted: matches!(err, Error::Aborted),
+                        will_retry: false,
+                        error_message: Some(err.to_string()),
+                    });
+                    return Err(err);
+                }
+            };
             if before_outcome.cancel {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -26093,7 +26963,16 @@ impl AgentSession {
             }
 
             let (origin_matches, current_origin) =
-                self.compaction_origin_matches_current(&origin).await?;
+                await_session_preparation(abort, self.compaction_origin_matches_current(&origin))
+                    .await
+                    .inspect_err(|err| {
+                        on_event(AgentEvent::AutoCompactionEnd {
+                            result: None,
+                            aborted: matches!(err, Error::Aborted),
+                            will_retry: false,
+                            error_message: Some(err.to_string()),
+                        });
+                    })?;
             if !origin_matches {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -26131,12 +27010,17 @@ impl AgentSession {
                     return Err(error);
                 }
                 let cx = crate::agent_cx::AgentCx::for_current_or_request();
-                let provider_admission = match self.provider_admission.acquire(cx.cx()).await {
+                let provider_admission = match await_session_preparation(
+                    abort,
+                    self.provider_admission.acquire(cx.cx()),
+                )
+                .await
+                {
                     Ok(provider_admission) => provider_admission,
                     Err(err) => {
                         on_event(AgentEvent::AutoCompactionEnd {
                             result: None,
-                            aborted: false,
+                            aborted: matches!(err, Error::Aborted),
                             will_retry: false,
                             error_message: Some(err.to_string()),
                         });
@@ -26157,6 +27041,7 @@ impl AgentSession {
                         Some(CompactionInstallGuard {
                             origin: Some(origin),
                             require_policy_fit: false,
+                            abort: abort.cloned(),
                         }),
                     )
                     .await;
@@ -26165,7 +27050,7 @@ impl AgentSession {
                     Err(err) => {
                         on_event(AgentEvent::AutoCompactionEnd {
                             result: None,
-                            aborted: false,
+                            aborted: matches!(err, Error::Aborted),
                             will_retry: false,
                             error_message: Some(err.to_string()),
                         });
@@ -26185,7 +27070,11 @@ impl AgentSession {
                     will_retry: false,
                     error_message: None,
                 });
-                return Ok(());
+                return if abort.is_some_and(AbortSignal::is_aborted) {
+                    Err(Error::Aborted)
+                } else {
+                    Ok(())
+                };
             }
 
             let explicit_order = prep.settings.method_order.is_some();
@@ -26210,18 +27099,21 @@ impl AgentSession {
             };
 
             let cx = crate::agent_cx::AgentCx::for_current_or_request();
-            let provider_permit = match self.provider_admission.acquire(cx.cx()).await {
-                Ok(provider_permit) => provider_permit,
-                Err(err) => {
-                    on_event(AgentEvent::AutoCompactionEnd {
-                        result: None,
-                        aborted: false,
-                        will_retry: false,
-                        error_message: Some(err.to_string()),
-                    });
-                    return Err(err);
-                }
-            };
+            let provider_permit =
+                match await_session_preparation(abort, self.provider_admission.acquire(cx.cx()))
+                    .await
+                {
+                    Ok(provider_permit) => provider_permit,
+                    Err(err) => {
+                        on_event(AgentEvent::AutoCompactionEnd {
+                            result: None,
+                            aborted: matches!(err, Error::Aborted),
+                            will_retry: false,
+                            error_message: Some(err.to_string()),
+                        });
+                        return Err(err);
+                    }
+                };
             if let Err(err) = self.provider_admission.ensure_allowed() {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -26241,6 +27133,15 @@ impl AgentSession {
                     error_message: Some(err.to_string()),
                 });
                 return Err(err);
+            }
+            if abort.is_some_and(AbortSignal::is_aborted) {
+                on_event(AgentEvent::AutoCompactionEnd {
+                    result: None,
+                    aborted: true,
+                    will_retry: false,
+                    error_message: Some(Error::Aborted.to_string()),
+                });
+                return Err(Error::Aborted);
             }
             if let Err(err) = self.compaction_worker.start_for_origin(
                 origin,
@@ -26264,7 +27165,11 @@ impl AgentSession {
             compacting_guard.keep_active();
         }
 
-        Ok(())
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            Err(Error::Aborted)
+        } else {
+            Ok(())
+        }
     }
 
     /// Failsafe for quota-blocked compaction.
@@ -26275,9 +27180,13 @@ impl AgentSession {
     /// window, apply a synchronous, provider-free compaction so every future
     /// provider call is not doomed to fail on an oversized context. Never runs
     /// while a background compaction is still pending, and skips extension
-    /// `before_compact` dispatch: this path exists to guarantee forward
-    /// progress, so nothing may cancel it.
-    async fn force_local_compaction_if_oversized(&self, on_event: AgentEventHandler) -> Result<()> {
+    /// `before_compact` dispatch so an extension cannot prevent this recovery.
+    /// The foreground caller can still cancel preparation before installation.
+    async fn force_local_compaction_if_oversized(
+        &self,
+        on_event: AgentEventHandler,
+        abort: Option<&AbortSignal>,
+    ) -> Result<()> {
         // An explicit policy must not install a different, unconfigured
         // transformation after its attempts have failed or exhausted quotas.
         if self.compaction_settings.method_order.is_some() {
@@ -26294,11 +27203,13 @@ impl AgentSession {
 
         let (preparation, origin) = {
             let cx = crate::agent_cx::AgentCx::for_request();
-            let mut session = self
-                .session
-                .lock(cx.cx())
-                .await
-                .map_err(|e| Error::session(e.to_string()))?;
+            let mut session = await_session_preparation(abort, async {
+                self.session
+                    .lock(cx.cx())
+                    .await
+                    .map_err(|e| Error::session(e.to_string()))
+            })
+            .await?;
             session.ensure_entry_ids();
             let entries = session
                 .entries_for_current_path()
@@ -26335,12 +27246,17 @@ impl AgentSession {
 
         let result = compaction::compact_local(prep, &self.agent.compaction_privacy());
         let cx = crate::agent_cx::AgentCx::for_current_or_request();
-        let provider_admission = match self.provider_admission.acquire(cx.cx()).await {
+        let provider_admission = match await_session_preparation(
+            abort,
+            self.provider_admission.acquire(cx.cx()),
+        )
+        .await
+        {
             Ok(provider_admission) => provider_admission,
             Err(err) => {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
-                    aborted: false,
+                    aborted: matches!(err, Error::Aborted),
                     will_retry: false,
                     error_message: Some(err.to_string()),
                 });
@@ -26358,9 +27274,15 @@ impl AgentSession {
             Some(CompactionInstallGuard {
                 origin: Some(origin),
                 require_policy_fit: false,
+                abort: abort.cloned(),
             }),
         )
-        .await
+        .await?;
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            Err(Error::Aborted)
+        } else {
+            Ok(())
+        }
     }
 
     fn compaction_runtime_handle(&mut self) -> Result<RuntimeHandle> {
@@ -26419,7 +27341,11 @@ impl AgentSession {
     ) -> Result<u64> {
         let cx = crate::agent_cx::AgentCx::for_request();
         let source = handoff_source.or(manual_source);
-        let abort = source.map(|(_, abort)| abort);
+        let abort = source.map(|(_, abort)| abort).or_else(|| {
+            install_guard
+                .as_ref()
+                .and_then(|guard| guard.abort.as_ref())
+        });
         let session_action_permit = if source.is_some() || install_guard.is_some() {
             Some(
                 await_session_preparation(abort, self.session_action_admission.acquire(cx.cx()))
@@ -26534,6 +27460,12 @@ impl AgentSession {
             tokens_after
         };
 
+        // The last cancellation boundary is before the durable transaction.
+        // Once saving starts, finish reconciliation and live installation even
+        // if the signal arrives while the filesystem worker is running.
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return Err(Error::Aborted);
+        }
         let mut persistence = self.save_enabled.then(|| TurnPersistenceGuard {
             admission: &self.provider_admission,
             cost_budget: self.agent.cost_budget(),
@@ -26791,6 +27723,7 @@ impl AgentSession {
             let install_guard = overflow.then(|| CompactionInstallGuard {
                 origin: Some(self.compaction_origin_for_session(&session)),
                 require_policy_fit: self.compaction_settings.method_order.is_some(),
+                abort: abort.cloned(),
             });
             (entries, prep, source_snapshot, install_guard)
         };
@@ -26812,13 +27745,26 @@ impl AgentSession {
             });
             let _compacting_guard = AtomicBoolGuard::activate(&self.extensions_is_compacting);
 
-            let before_outcome = self
+            let before_outcome = match self
                 .dispatch_before_compact(
                     &prep,
                     &entries,
                     handoff.map(|(focus, _)| focus).or(instructions),
+                    abort,
                 )
-                .await;
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    on_event(AgentEvent::AutoCompactionEnd {
+                        result: None,
+                        aborted: matches!(err, Error::Aborted),
+                        will_retry: false,
+                        error_message: Some(err.to_string()),
+                    });
+                    return Err(err);
+                }
+            };
             if before_outcome.cancel || abort.is_some_and(AbortSignal::is_aborted) {
                 on_event(AgentEvent::AutoCompactionEnd {
                     result: None,
@@ -27096,6 +28042,10 @@ impl AgentSession {
             ));
         }
 
+        // Extension reconfiguration may publish tools before the new manager
+        // is installed. Retire old owned dispatchers before any such effects.
+        self.agent.background_tools.revoke();
+
         #[cfg(feature = "wasm-host")]
         if js_specs.is_empty() && native_specs.is_empty() && wasm_specs.is_empty() {
             let disabled_ai_completion = self.extension_completion_state_for(Default::default())?;
@@ -27316,6 +28266,7 @@ impl AgentSession {
         manager.set_session(Arc::new(AgentExtensionSession {
             handle: SessionHandle(self.session.clone()),
             model_catalog: ExtensionModelCatalog::new(Arc::clone(&candidate_ai_completion)),
+            plan_state: self.agent.plan_state(),
             session_action_admission: self.session_action_admission.clone(),
             is_streaming: Arc::clone(&self.extensions_is_streaming),
             is_compacting: Arc::clone(&self.extensions_is_compacting),
@@ -28091,7 +29042,8 @@ impl AgentSession {
         let authority = admission.acquire_transition_authority(cx.cx()).await?;
         let session_actions = self.session_action_admission_gate();
         let _session_action = session_actions.acquire(cx.cx()).await?;
-        self.restore_retry_tail_outcome(&cx, false, &authority).await
+        self.restore_retry_tail_outcome(&cx, false, &authority)
+            .await
     }
 
     async fn dispatch_input_event(
@@ -28130,8 +29082,8 @@ impl AgentSession {
         Ok(apply_input_event_response(response, text, images))
     }
 
-    /// Input and readiness hooks own the same cancellable startup boundary.
-    /// Dropping their dispatch future signals the native actor out of band,
+    /// Input, readiness and compaction hooks share a cancellable dispatch
+    /// boundary. Dropping the dispatch future signals the native actor out of band,
     /// cancelling pending hostcalls and quarantining late extension work. A
     /// response racing cancellation must never become accepted user input.
     async fn dispatch_pre_turn_event_with_abort(
@@ -28225,13 +29177,18 @@ impl AgentSession {
         preparation: &compaction::CompactionPreparation,
         branch_entries: &[crate::session::SessionEntry],
         custom_instructions: Option<&str>,
-    ) -> BoxFuture<'static, SessionBeforeCompactOutcome> {
+        abort: Option<&AbortSignal>,
+    ) -> BoxFuture<'static, Result<SessionBeforeCompactOutcome>> {
+        if abort.is_some_and(AbortSignal::is_aborted) {
+            return futures::future::ready(Err(Error::Aborted)).boxed();
+        }
+        let abort = abort.cloned();
         let Some(manager) = self
             .extensions
             .as_ref()
             .map(|region| region.manager().clone())
         else {
-            return futures::future::ready(SessionBeforeCompactOutcome::default()).boxed();
+            return futures::future::ready(Ok(SessionBeforeCompactOutcome::default())).boxed();
         };
         let tokens_before = preparation.tokens_before;
         let prep_value = compaction::compaction_preparation_to_value(preparation);
@@ -28248,23 +29205,29 @@ impl AgentSession {
         }
 
         async move {
-            let response = manager
-                .dispatch_event_with_response(
-                    ExtensionEventName::SessionBeforeCompact,
-                    Some(Value::Object(payload)),
-                    // gh #178: a dedicated long-running budget — this hook may
-                    // legitimately await the host compaction bridge.
-                    ExtensionEventName::SessionBeforeCompact.default_timeout_ms(),
-                )
-                .await;
+            // Use the same actor cancellation boundary as input/readiness
+            // hooks. Dropping a pending dispatch retires its hostcalls and
+            // quarantines late replies instead of accepting a replacement
+            // summary after the caller stopped the operation.
+            let response = Self::dispatch_pre_turn_event_with_abort(
+                &manager,
+                ExtensionEventName::SessionBeforeCompact,
+                Value::Object(payload),
+                // gh #178: a dedicated long-running budget — this hook may
+                // legitimately await the host compaction bridge.
+                ExtensionEventName::SessionBeforeCompact.default_timeout_ms(),
+                abort.as_ref(),
+            )
+            .await;
 
             match response {
-                Ok(value) => apply_session_before_compact_response(value, tokens_before),
+                Ok(value) => Ok(apply_session_before_compact_response(value, tokens_before)),
+                Err(Error::Aborted) => Err(Error::Aborted),
                 Err(err) => {
                     tracing::warn!(
                         "session_before_compact extension hook failed (fail-open): {err}"
                     );
-                    SessionBeforeCompactOutcome::default()
+                    Ok(SessionBeforeCompactOutcome::default())
                 }
             }
         }
@@ -28649,7 +29612,8 @@ impl AgentSession {
         let on_event = turn.event_handler();
         self.sync_runtime_selection_from_session_header().await?;
 
-        self.maybe_compact(Arc::clone(&on_event)).await?;
+        self.maybe_compact(Arc::clone(&on_event), abort.as_ref())
+            .await?;
         let history = {
             let cx = crate::agent_cx::AgentCx::for_request();
             let session = self
@@ -28734,7 +29698,8 @@ impl AgentSession {
         let on_event = turn.event_handler();
         self.sync_runtime_selection_from_session_header().await?;
 
-        self.maybe_compact(Arc::clone(&on_event)).await?;
+        self.maybe_compact(Arc::clone(&on_event), abort.as_ref())
+            .await?;
         let history = {
             let cx = crate::agent_cx::AgentCx::for_request();
             let session = self
@@ -28840,7 +29805,8 @@ impl AgentSession {
         let on_event = turn.event_handler();
         self.sync_runtime_selection_from_session_header().await?;
 
-        self.maybe_compact(Arc::clone(&on_event)).await?;
+        self.maybe_compact(Arc::clone(&on_event), abort.as_ref())
+            .await?;
         let history = {
             let cx = crate::agent_cx::AgentCx::for_request();
             let session = self

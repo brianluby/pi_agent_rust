@@ -37,6 +37,7 @@ use uuid::Uuid;
 pub(crate) mod bash_session;
 mod client_files;
 mod client_terminals;
+mod grep_context;
 mod interim_response;
 mod structured_json;
 mod structured_sqlite;
@@ -297,9 +298,47 @@ pub struct ToolSamplingResult {
 /// Implementations must enforce the live registry, approval, plan, cancellation
 /// and privacy policies. A tool receives this only for the current invocation;
 /// it must never retain it in an interpreter, registry snapshot or background
-/// task. Standalone tools do not acquire this authority implicitly.
+/// task. Explicit background work must request a separate owned, revocable
+/// host through background_host. Standalone tools never acquire it implicitly.
 #[async_trait]
 pub trait ToolInvocationHost: Send + Sync {
+    /// Export an independently owned dispatcher for explicitly backgrounded
+    /// native work. The original borrowed host must not escape its call.
+    /// Implementations must bind the captured session and retain live policy,
+    /// cancellation and owner-revocation checks throughout the task's lifetime.
+    async fn background_host(
+        &self,
+        _expected_session: &str,
+    ) -> Result<Arc<dyn ToolInvocationHost>> {
+        Err(Error::tool(
+            "eval",
+            "EVAL_BACKGROUND_HOST_UNAVAILABLE: this host cannot retain tool-call authority",
+        ))
+    }
+
+    /// Check an exported host even while its cell is computing without making
+    /// tool calls. Custom hosts must explicitly opt in; borrowing the default
+    /// implementation cannot turn a completed foreground call into authority.
+    async fn check_background_session(&self, _expected_session: &str) -> Result<()> {
+        Err(Error::tool(
+            "eval",
+            "EVAL_BACKGROUND_HOST_UNAVAILABLE: no owned background host is active",
+        ))
+    }
+
+    /// Obtain the current owned host's privacy projection without awaiting
+    /// inside a synchronous progress callback. Background work must retain its
+    /// admission policy as a floor as well as applying this fresh projection.
+    fn background_privacy(
+        &self,
+        _expected_session: &str,
+    ) -> Result<crate::text_completion::AuxiliaryPrivacySnapshot> {
+        Err(Error::tool(
+            "eval",
+            "EVAL_BACKGROUND_PRIVACY: this host cannot publish live background privacy",
+        ))
+    }
+
     /// `expected_session` is captured by the native caller before admission,
     /// never supplied by guest code or resolved afresh at the first tool call.
     async fn call_tool(
@@ -2110,8 +2149,6 @@ const TOOL_OUTPUT_CACHE_MAX_ENTRY_BYTES: usize = DEFAULT_MAX_BYTES + 64 * 1024;
 const TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES: usize = 2048;
 const TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_BYTES: u64 = 8 * 1024 * 1024;
 const TOOL_OUTPUT_CACHE_MAX_FILE_HASH_BYTES: u64 = 2 * 1024 * 1024;
-const GREP_CONTEXT_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
-const GREP_CONTEXT_MAX_LINES: usize = 200_000;
 const RECURSIVE_SCAN_IGNORE_CONTROL_MAX_BYTES: u64 = 8 * 1024 * 1024;
 
 #[cfg(unix)]
@@ -2361,24 +2398,6 @@ where
         cwd.join(path)
     };
     open_regular_file_within_roots_with(&path, &[cwd.to_path_buf()], before_open)
-}
-
-fn read_scoped_file_capped_sync(
-    path: &Path,
-    cwd: &Path,
-    max_bytes: u64,
-) -> std::io::Result<Vec<u8>> {
-    let file = open_scoped_regular_file_for_read_with(path, cwd, || {})?;
-    let mut contents = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut contents)?;
-    if u64::try_from(contents.len()).unwrap_or(u64::MAX) > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{} exceeds {max_bytes} bytes", path.display()),
-        ));
-    }
-    Ok(contents)
 }
 
 pub(crate) fn read_file_capped_within_roots_sync(
@@ -2912,21 +2931,13 @@ fn fingerprint_directory_immediate(path: &Path) -> Option<[u8; 32]> {
     )
     .ok()?;
 
-    let mut entries = std::fs::read_dir(path)
-        .ok()?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .ok()?;
-    if entries.len() > TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES {
-        return None;
-    }
-    entries.sort_by_key(std::fs::DirEntry::file_name);
-
     let mut hasher = sha2::Sha256::new();
     update_fingerprint_metadata(&mut hasher, Path::new(""), &metadata);
-    for entry in entries {
-        let entry_path = entry.path();
-        let rel = entry.file_name();
-        let rel = Path::new(&rel);
+    let mut entries = Vec::new();
+    let mut remaining = TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES;
+    queue_fingerprint_children(path, &mut entries, &mut remaining)?;
+    while let Some(entry_path) = entries.pop() {
+        let rel = Path::new(entry_path.file_name()?);
         let entry_metadata = std::fs::symlink_metadata(&entry_path).ok()?;
         update_fingerprint_metadata(&mut hasher, rel, &entry_metadata);
         if entry_metadata.file_type().is_symlink() {
@@ -2954,10 +2965,9 @@ fn fingerprint_directory_recursive(path: &Path) -> Option<[u8; 32]> {
     )
     .ok()?;
 
-    let mut budget = FingerprintBudget::default();
     let mut hasher = sha2::Sha256::new();
     update_fingerprint_metadata(&mut hasher, Path::new(""), &metadata);
-    fingerprint_tree(path, path, &mut budget, &mut hasher)?;
+    fingerprint_tree(path, &mut hasher)?;
     Some(hasher.finalize().into())
 }
 
@@ -2967,33 +2977,29 @@ struct FingerprintBudget {
     bytes: u64,
 }
 
-fn fingerprint_tree(
-    root: &Path,
+/// Charge entries at enumeration time, before sorting or opening any of them.
+/// Keep paths rather than DirEntry handles so pending siblings do not pin
+/// directory descriptors. Pop in lexical order to preserve the cache digest.
+fn queue_fingerprint_children(
     dir: &Path,
-    budget: &mut FingerprintBudget,
-    hasher: &mut sha2::Sha256,
+    pending: &mut Vec<PathBuf>,
+    remaining: &mut usize,
 ) -> Option<()> {
-    let dir_metadata = std::fs::metadata(dir).ok()?;
-    ensure_effective_mode_access(
-        &dir_metadata,
-        dir,
-        UNIX_ACCESS_READ | UNIX_ACCESS_SEARCH,
-        "cache directory scanning",
-    )
-    .ok()?;
-    let mut entries = std::fs::read_dir(dir)
-        .ok()?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .ok()?;
-    entries.sort_by_key(std::fs::DirEntry::path);
+    let start = pending.len();
+    for entry in std::fs::read_dir(dir).ok()? {
+        *remaining = remaining.checked_sub(1)?;
+        pending.push(entry.ok()?.path());
+    }
+    pending[start..].sort_unstable_by(|a, b| b.cmp(a));
+    Some(())
+}
 
-    for entry in entries {
-        budget.entries = budget.entries.saturating_add(1);
-        if budget.entries > TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES {
-            return None;
-        }
-
-        let entry_path = entry.path();
+fn fingerprint_tree(root: &Path, hasher: &mut sha2::Sha256) -> Option<()> {
+    let mut pending = Vec::new();
+    let mut remaining_entries = TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_FILES;
+    let mut remaining_bytes = TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_BYTES;
+    queue_fingerprint_children(root, &mut pending, &mut remaining_entries)?;
+    while let Some(entry_path) = pending.pop() {
         let rel = entry_path.strip_prefix(root).unwrap_or(&entry_path);
         let metadata = std::fs::symlink_metadata(&entry_path).ok()?;
         update_fingerprint_metadata(hasher, rel, &metadata);
@@ -3001,7 +3007,14 @@ fn fingerprint_tree(
         if metadata.file_type().is_symlink() {
             update_symlink_target(hasher, &entry_path);
         } else if metadata.is_dir() {
-            fingerprint_tree(root, &entry_path, budget, hasher)?;
+            ensure_effective_mode_access(
+                &metadata,
+                &entry_path,
+                UNIX_ACCESS_READ | UNIX_ACCESS_SEARCH,
+                "cache directory scanning",
+            )
+            .ok()?;
+            queue_fingerprint_children(&entry_path, &mut pending, &mut remaining_entries)?;
         } else if metadata.is_file() {
             if metadata.len() > TOOL_OUTPUT_CACHE_MAX_FILE_HASH_BYTES {
                 return None;
@@ -3013,12 +3026,11 @@ fn fingerprint_tree(
                 "cache file reading",
             )
             .ok()?;
-            budget.bytes = budget.bytes.saturating_add(metadata.len());
-            if budget.bytes > TOOL_OUTPUT_CACHE_MAX_FINGERPRINT_BYTES {
+            remaining_bytes = remaining_bytes.checked_sub(metadata.len())?;
+            let bytes = read_file_capped_sync(&entry_path, metadata.len()).ok()?;
+            if u64::try_from(bytes.len()).ok()? != metadata.len() {
                 return None;
             }
-            let bytes =
-                read_file_capped_sync(&entry_path, TOOL_OUTPUT_CACHE_MAX_FILE_HASH_BYTES).ok()?;
             hasher.update(sha2::Sha256::digest(&bytes));
         }
     }
@@ -7466,7 +7478,12 @@ async fn resolve_bound_tool_hub(
     scope: Option<&crate::jobs::JobSessionScope>,
     owner: &AgentCx,
 ) -> Result<crate::agent_hub::SharedHub> {
-    let cancelled = || Error::tool(tool_name, "Command cancelled while resolving session authority");
+    let cancelled = || {
+        Error::tool(
+            tool_name,
+            "Command cancelled while resolving session authority",
+        )
+    };
     owner.checkpoint().map_err(|_| cancelled())?;
     let Some(scope) = scope else {
         return Ok(crate::agent_hub::current_registry());
@@ -11182,8 +11199,8 @@ impl Tool for JobsTool {
     }
 
     fn description(&self) -> &str {
-        "Manage this session's background bash jobs, async subagent tasks and \
-         retained eval model requests. \
+        "Manage this session's background bash jobs, async subagent tasks, \
+         whole eval cells and retained eval model requests. \
          Actions: `list` (jobs with status/pid/artifact), `wait` (wait until a job \
          settles, bounded; timeoutMs:0 polls), `cancel` (stop owned work and its \
          child process tree). Native task snapshots include their complete \
@@ -11272,10 +11289,9 @@ impl Tool for JobsTool {
                     Ok(serde_json::to_value(&snapshot)?)
                 }
                 "cancel" => {
-                    let job_id = input
-                        .job_id
-                        .as_deref()
-                        .ok_or_else(|| Error::validation("jobs cancel requires jobId".to_string()))?;
+                    let job_id = input.job_id.as_deref().ok_or_else(|| {
+                        Error::validation("jobs cancel requires jobId".to_string())
+                    })?;
                     let snapshot = crate::jobs::cancel_async(&owner_session_id, job_id).await?;
                     Ok(serde_json::to_value(&snapshot)?)
                 }
@@ -16399,9 +16415,8 @@ impl Tool for GrepTool {
             return Ok(output);
         }
 
-        let mut output_builder = HeadTruncatingLineWriter::new(DEFAULT_MAX_BYTES);
-        let mut artifact_source = String::new();
-        let mut lines_truncated = false;
+        let mut rendered = grep_context::GrepContextOutput::new();
+        let context_owner = AgentCx::for_current_or_request();
 
         // Group matches by file to merge overlapping context windows
         let mut file_order: Vec<PathBuf> = Vec::new();
@@ -16436,87 +16451,58 @@ impl Tool for GrepTool {
                 .remove(&file_path)
                 .ok_or_else(|| Error::tool("grep", "missing logical scanner result path"))?;
             let relative_path = format_grep_path(&logical_path, cwd_scope.logical_path());
-            // A pinned regular-file root renders context from the held
-            // descriptor so a post-pin rename/symlink swap of the logical
-            // path cannot redirect or break the read.
-            let lines = if scoped_root.is_file_root() {
-                get_pinned_file_lines_async(&scoped_root).await
-            } else {
-                get_file_lines_async(&file_path, &scan_read_scope).await
-            };
-
-            if lines.is_empty() {
-                if let Some(first_match) = match_lines.first() {
-                    let line = format!(
-                        "{relative_path}:{first_match}: (unable to read file or too large)"
-                    );
-                    output_builder.push_line(&line);
-                    append_artifact_source_line(&mut artifact_source, &line);
-                }
-                continue;
-            }
-
             match_lines.sort_unstable();
             match_lines.dedup();
-
-            let mut blocks: Vec<(usize, usize)> = Vec::new();
-            for &line_number in &match_lines {
-                let start = if context_value > 0 {
-                    line_number.saturating_sub(context_value).max(1)
-                } else {
-                    line_number
-                };
-                let end = if context_value > 0 {
-                    line_number.saturating_add(context_value).min(lines.len())
-                } else {
-                    line_number
-                };
-
-                if let Some(last_block) = blocks.last_mut()
-                    && start <= last_block.1.saturating_add(1)
-                {
-                    last_block.1 = last_block.1.max(end);
-                    continue;
-                }
-                blocks.push((start, end));
-            }
-
-            for (i, (start, end)) in blocks.into_iter().enumerate() {
-                if i > 0 {
-                    output_builder.push_line("--");
-                    append_artifact_source_line(&mut artifact_source, "--");
-                }
-                for current in start..=end {
-                    let line_text = lines.get(current - 1).map_or("", String::as_str);
-                    let sanitized = line_text.replace('\r', "");
-                    let truncated = truncate_line(&sanitized, GREP_MAX_LINE_LENGTH);
-                    if truncated.was_truncated {
-                        lines_truncated = true;
-                    }
-
-                    if input.hashline {
-                        let line_idx = current - 1; // 0-indexed for hashline
-                        let tag = format_hashline_tag(line_idx, &sanitized);
-                        let line = if match_lines.binary_search(&current).is_ok() {
-                            format!("{relative_path}:{tag}: {}", truncated.text)
-                        } else {
-                            format!("{relative_path}-{tag}- {}", truncated.text)
-                        };
-                        output_builder.push_line(&line);
-                        append_artifact_source_line(&mut artifact_source, &line);
-                    } else if match_lines.binary_search(&current).is_ok() {
-                        let line = format!("{relative_path}:{current}: {}", truncated.text);
-                        output_builder.push_line(&line);
-                        append_artifact_source_line(&mut artifact_source, &line);
-                    } else {
-                        let line = format!("{relative_path}-{current}- {}", truncated.text);
-                        output_builder.push_line(&line);
-                        append_artifact_source_line(&mut artifact_source, &line);
-                    }
-                }
+            let first_match = match_lines[0];
+            let hashline = input.hashline;
+            let scope = scan_read_scope.clone();
+            let owner = context_owner.clone();
+            let display_path = relative_path.clone();
+            // Unix file operands were searched through this held descriptor.
+            // Windows pins ancestors and reopens the logical file as before.
+            let file_root = scoped_root.is_file_root();
+            #[cfg(unix)]
+            let pinned = file_root.then(|| scoped_root.handle.try_clone());
+            let (updated, result) = asupersync::runtime::spawn_blocking_io(move || {
+                #[cfg(not(unix))]
+                let pinned = file_root.then(|| open_regular_file_for_capped_read(&logical_path));
+                let file = pinned.unwrap_or_else(|| {
+                    open_scoped_regular_file_for_read_with(&file_path, &scope, || {})
+                });
+                let result = file.and_then(|file| {
+                    rendered.render(
+                        file,
+                        &display_path,
+                        &match_lines,
+                        context_value,
+                        hashline,
+                        &owner,
+                    )
+                });
+                Ok((rendered, result))
+            })
+            .await
+            .map_err(|error| Error::tool("grep", error_for_line_output(&error)))?;
+            rendered = updated;
+            context_owner
+                .checkpoint()
+                .map_err(|_| Error::tool("grep", "Command cancelled"))?;
+            if let Err(error) = result {
+                tracing::debug!(
+                    "Failed to render grep result {relative_path}: {}",
+                    error_for_line_output(&error)
+                );
+                rendered.push(&format!(
+                    "{relative_path}:{first_match}: (unable to read file)"
+                ));
             }
         }
 
+        let grep_context::GrepContextOutput {
+            preview: output_builder,
+            artifact: artifact_source,
+            lines_truncated,
+        } = rendered;
         // Apply byte truncation while writing, avoiding a second joined copy.
         let mut truncation = output_builder.finish();
 
@@ -18351,9 +18337,7 @@ impl ProcessGuard {
             .map_or(Ok(None), std::process::Child::try_wait)?;
         if status.is_some()
             && self.cleanup_mode == ProcessCleanupMode::ProcessGroupTree
-            && (cfg!(windows)
-                || self.shell_process.is_some()
-                || self.scope_invocation.is_some())
+            && (cfg!(windows) || self.shell_process.is_some() || self.scope_invocation.is_some())
             && let Some(child) = &self.child
         {
             // Descendants can retain stdout after their root exits. Close the
@@ -18441,9 +18425,7 @@ impl ProcessGuard {
         // the child handle and its registered Windows Job available.
         let status = child.wait()?;
         if self.cleanup_mode == ProcessCleanupMode::ProcessGroupTree
-            && (cfg!(windows)
-                || self.shell_process.is_some()
-                || self.scope_invocation.is_some())
+            && (cfg!(windows) || self.shell_process.is_some() || self.scope_invocation.is_some())
         {
             terminate_reaped_child_discipline(child.id());
             self.cleanup_mode = ProcessCleanupMode::ChildOnly;
@@ -18672,6 +18654,61 @@ pub(crate) fn guard_process_spawn<T>(spawn: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Retry a Unix subprocess spawn under [`guard_unix_process_spawn`] on Linux's
+/// transient `ETXTBSY` (`ErrorKind::ExecutableFileBusy`) race when another
+/// thread forked while a freshly written executable script was briefly open for
+/// writing. `OPENPTY_CLOEXEC_GATE` is released before each backoff sleep.
+#[cfg(unix)]
+fn spawn_unix_with_etxtbsy_retry<T>(
+    mut spawn: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    const MAX_ETXTBSY_RETRIES: u8 = 8;
+    let mut attempts = 0u8;
+    loop {
+        match guard_unix_process_spawn(&mut spawn) {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempts < MAX_ETXTBSY_RETRIES =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5 * u64::from(attempts)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn spawn_unix_command_retrying_etxtbsy(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    spawn_unix_with_etxtbsy_retry(|| command.spawn())
+}
+
+/// Spawn a command under [`guard_process_spawn`], release `OPENPTY_CLOEXEC_GATE`
+/// immediately after `spawn()`, and then collect output via
+/// `wait_with_output()` while preserving any stdio configuration already set on
+/// `command` (for example `command.stdout(file)`).
+///
+/// Callers must configure `stdin`/`stdout`/`stderr` on `command` before calling
+/// (typically `Stdio::null()` / `Stdio::piped()` / `Stdio::piped()`, or a file
+/// redirection when capturing output to disk).
+///
+/// Wrapping `Command::output()` directly inside `guard_process_spawn` holds
+/// `OPENPTY_CLOEXEC_GATE`'s shared read lock for the entire lifetime of the
+/// child process, starving concurrent `open_pty_pair()` write locks (and, under
+/// writer-preferring `RwLock` implementations, all other guarded spawns).
+pub(crate) fn guarded_command_output(
+    command: &mut std::process::Command,
+) -> std::io::Result<std::process::Output> {
+    #[cfg(unix)]
+    let child = spawn_unix_command_retrying_etxtbsy(command)?;
+    #[cfg(not(unix))]
+    let child = guard_process_spawn(|| command.spawn())?;
+    child.wait_with_output()
+}
+
 /// Spawn a command onto a PTY slave while holding `OPENPTY_CLOEXEC_GATE`'s
 /// shared read lock on Unix so concurrent PTY-vs-PTY allocations cannot inherit
 /// each other's transiently non-`FD_CLOEXEC` slave descriptors.
@@ -18720,7 +18757,7 @@ pub(crate) fn spawn_command_with_job_discipline(
     }
     #[cfg(unix)]
     {
-        guard_unix_process_spawn(|| command.spawn())
+        spawn_unix_command_retrying_etxtbsy(command)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -19503,137 +19540,6 @@ fn format_grep_path(file_path: &Path, cwd: &Path) -> String {
     }
 
     path_for_line_output(file_path)
-}
-
-async fn get_file_lines_async(path: &Path, cwd: &Path) -> Vec<String> {
-    // Match Node's `readFileSync(..., "utf-8")` behavior: decode lossily rather than failing.
-    // Open the exact result path without following a terminal link and
-    // verify its descriptor identity against the scoped path snapshot.
-    // This prevents a concurrent workspace mutation from swapping an rg
-    // result to an out-of-scope file between search and context rendering.
-    let path_for_read = path.to_path_buf();
-    let cwd_for_read = cwd.to_path_buf();
-    let bytes = match asupersync::runtime::spawn_blocking_io(move || {
-        read_scoped_file_capped_sync(&path_for_read, &cwd_for_read, GREP_CONTEXT_MAX_FILE_BYTES)
-    })
-    .await
-    {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            tracing::debug!(
-                "Failed to read grep file {}: {}",
-                path_for_line_output(path),
-                error_for_line_output(&err)
-            );
-            return Vec::new();
-        }
-    };
-    split_grep_context_lines(&bytes, path)
-}
-
-/// Render grep context lines for a pinned regular-file scan root by reading
-/// the held descriptor itself (offset-independent `read_at`/`seek_read`), so
-/// a rename/symlink swap of the logical path after pinning cannot redirect or
-/// break context rendering.
-async fn get_pinned_file_lines_async(scoped_root: &ScopedScanRoot) -> Vec<String> {
-    let logical = scoped_root.logical_path().to_path_buf();
-    #[cfg(unix)]
-    let handle = match scoped_root.handle.try_clone() {
-        Ok(handle) => handle,
-        Err(err) => {
-            tracing::debug!(
-                "Failed to clone pinned grep file handle {}: {}",
-                path_for_line_output(&logical),
-                error_for_line_output(&err)
-            );
-            return Vec::new();
-        }
-    };
-    #[cfg(unix)]
-    let bytes = {
-        let read = asupersync::runtime::spawn_blocking_io(move || {
-            use std::os::unix::fs::FileExt as _;
-
-            let cap = usize::try_from(GREP_CONTEXT_MAX_FILE_BYTES).unwrap_or(usize::MAX);
-            let mut bytes = Vec::new();
-            let mut offset = 0u64;
-            // Heap-allocated: 64KiB on the stack trips clippy::large_stack_arrays.
-            let mut chunk = vec![0u8; 64 * 1024];
-            loop {
-                let read = handle.read_at(&mut chunk, offset)?;
-                if read == 0 {
-                    break;
-                }
-                bytes.extend_from_slice(&chunk[..read]);
-                offset = offset.saturating_add(read as u64);
-                if bytes.len() > cap {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("pinned grep file exceeds {GREP_CONTEXT_MAX_FILE_BYTES} bytes"),
-                    ));
-                }
-            }
-            Ok(bytes)
-        })
-        .await;
-        match read {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::debug!(
-                    "Failed to read pinned grep file {}: {}",
-                    path_for_line_output(&logical),
-                    error_for_line_output(&err)
-                );
-                return Vec::new();
-            }
-        }
-    };
-    // Windows pins parent components rather than the file itself; the
-    // logical-path read below matches the platform's established posture.
-    #[cfg(not(unix))]
-    let bytes = {
-        let path_for_read = logical.clone();
-        match asupersync::runtime::spawn_blocking_io(move || {
-            read_file_capped_sync(&path_for_read, GREP_CONTEXT_MAX_FILE_BYTES)
-        })
-        .await
-        {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::debug!(
-                    "Failed to read pinned grep file {}: {}",
-                    path_for_line_output(&logical),
-                    error_for_line_output(&err)
-                );
-                return Vec::new();
-            }
-        }
-    };
-    split_grep_context_lines(&bytes, &logical)
-}
-
-/// Lossily decode grep file bytes into display lines, normalizing `\r`
-/// variants and enforcing [`GREP_CONTEXT_MAX_LINES`].
-fn split_grep_context_lines(bytes: &[u8], path: &Path) -> Vec<String> {
-    let content = String::from_utf8_lossy(bytes);
-    let mut lines = Vec::new();
-    for line in content.split('\n') {
-        let trimmed = line.strip_suffix('\r').unwrap_or(line);
-        for piece in trimmed.split('\r') {
-            if lines.len() == GREP_CONTEXT_MAX_LINES {
-                tracing::debug!(
-                    "Refusing to materialize more than {GREP_CONTEXT_MAX_LINES} grep context lines from {}",
-                    path_for_line_output(path)
-                );
-                return Vec::new();
-            }
-            lines.push(piece.to_string());
-        }
-    }
-    if content.ends_with('\n') && lines.last().is_some_and(std::string::String::is_empty) {
-        lines.pop();
-    }
-    lines
 }
 
 fn find_fd_binary() -> Option<&'static str> {
@@ -21529,6 +21435,31 @@ mod tests {
         });
     }
 
+    #[test]
+    fn fingerprint_scan_charges_siblings_before_descending() {
+        let tmp = tempfile::tempdir().expect("cache workspace");
+        let branch = tmp.path().join("a");
+        std::fs::create_dir(&branch).unwrap();
+        std::fs::write(tmp.path().join("z"), []).unwrap();
+        std::fs::write(branch.join("b"), []).unwrap();
+        std::fs::write(branch.join("c"), []).unwrap();
+
+        let mut pending = Vec::new();
+        let mut remaining = 4;
+        queue_fingerprint_children(tmp.path(), &mut pending, &mut remaining).unwrap();
+        assert_eq!(pending.pop().unwrap(), branch);
+        assert_eq!(remaining, 2);
+        queue_fingerprint_children(&branch, &mut pending, &mut remaining).unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(pending.pop().unwrap(), branch.join("b"));
+        assert_eq!(pending.pop().unwrap(), branch.join("c"));
+        assert_eq!(pending.pop().unwrap(), tmp.path().join("z"));
+
+        let mut remaining = 1;
+        assert!(queue_fingerprint_children(&branch, &mut pending, &mut remaining).is_none());
+        assert_eq!(pending.len(), 1, "over-budget entries must never be queued");
+    }
+
     #[cfg(unix)]
     #[test]
     fn cache_permission_fingerprints_do_not_read_mode_denied_content() {
@@ -23098,7 +23029,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_get_file_lines_async_unreadable_file_returns_empty() {
+    fn grep_context_rejects_an_unreadable_file() {
         asupersync::test_utils::run_test(|| async {
             let tmp = tempfile::tempdir().unwrap();
             let path = tmp.path().join("secret.txt");
@@ -23114,14 +23045,14 @@ mod tests {
                 std::io::ErrorKind::PermissionDenied
             );
 
-            let lines = get_file_lines_async(&path, tmp.path()).await;
-            assert!(lines.is_empty());
+            let err = open_scoped_regular_file_for_read_with(&path, tmp.path(), || {}).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         });
     }
 
     #[cfg(unix)]
     #[test]
-    fn test_get_file_lines_async_unsearchable_parent_returns_empty() {
+    fn grep_context_rejects_an_unsearchable_parent() {
         asupersync::test_utils::run_test(|| async {
             let tmp = tempfile::tempdir().expect("create temp dir");
             let locked_dir = tmp.path().join("locked");
@@ -23138,8 +23069,8 @@ mod tests {
                 std::io::ErrorKind::PermissionDenied
             );
 
-            let lines = get_file_lines_async(&path, tmp.path()).await;
-            assert!(lines.is_empty());
+            let err = open_scoped_regular_file_for_read_with(&path, tmp.path(), || {}).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
         });
     }
 
@@ -25219,8 +25150,11 @@ mod tests {
             let tmp = tempfile::tempdir().expect("temporary command directory");
             // The independent watchdog makes a regressed, starving receiver
             // fail by ordinary process exit instead of hanging the suite.
+            // Emit 64 KiB per stream per iteration (128 KiB/iter) so the loop
+            // crosses the 1 MiB DEFAULT_MAX_BYTES spill threshold in ~8
+            // iterations even under heavy host CPU load before the 2s timeout.
             let command = "(sleep 15; kill -KILL $$) & \
-                while :; do printf '%8192s' stdout; printf '%8192s' stderr >&2; done";
+                while :; do printf '%65536s\n' stdout; printf '%65536s\n' stderr >&2; done";
 
             for use_pty in [false, true] {
                 let result = if use_pty {
@@ -25229,7 +25163,7 @@ mod tests {
                         None,
                         None,
                         command,
-                        Some(1),
+                        Some(2),
                         None,
                         None,
                         None,
@@ -25237,7 +25171,7 @@ mod tests {
                     )
                     .await
                 } else {
-                    run_bash_command(tmp.path(), None, None, command, Some(1), None).await
+                    run_bash_command(tmp.path(), None, None, command, Some(2), None).await
                 }
                 .expect("flooding command must return its timeout result");
 
@@ -25657,6 +25591,119 @@ mod tests {
                 .expect("spawner handle")
                 .join()
                 .expect("spawner thread panicked");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn guarded_command_output_releases_openpty_gate_before_child_exits() {
+            use std::thread;
+            use std::time::{Duration, Instant};
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ready = dir.path().join("ready");
+            let release = dir.path().join("release");
+            let ready_for_child = ready.clone();
+            let release_for_child = release.clone();
+
+            let worker = thread::spawn(move || {
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "printf ok > \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.01; done; printf done",
+                    "guarded-output-test",
+                ])
+                .arg(&ready_for_child)
+                .arg(&release_for_child)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+                guarded_command_output(&mut cmd)
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                ready.exists(),
+                "child did not signal readiness before timeout"
+            );
+
+            // While the child is still alive inside wait_with_output(), acquiring
+            // OPENPTY_CLOEXEC_GATE's exclusive write lock must succeed immediately;
+            // wrapping Command::output() inside guard_process_spawn() would deadlock here.
+            let pair =
+                open_pty_pair(portable_pty::PtySize::default()).expect("open_pty_pair unblocked");
+            drop(pair);
+
+            std::fs::write(&release, b"go").expect("signal child exit");
+            let output = worker
+                .join()
+                .expect("worker thread panicked")
+                .expect("guarded_command_output succeeded");
+            assert!(output.status.success(), "child exited non-zero: {output:?}");
+            assert_eq!(output.stdout, b"done");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn guarded_command_output_preserves_caller_stdout_file_redirection() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let redirected_path = dir.path().join("stdout.bin");
+            let file = std::fs::File::create(&redirected_path).expect("create redirect file");
+
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "printf redirected; printf err >&2"])
+                .stdin(std::process::Stdio::null())
+                .stdout(file)
+                .stderr(std::process::Stdio::piped());
+
+            let output = guarded_command_output(&mut cmd).expect("guarded_command_output");
+            assert!(output.status.success(), "child exited non-zero: {output:?}");
+            assert!(
+                output.stdout.is_empty(),
+                "caller-redirected stdout must go to the file, not a replacement pipe"
+            );
+            assert_eq!(output.stderr, b"err");
+            assert_eq!(
+                std::fs::read(&redirected_path).expect("read redirected file"),
+                b"redirected"
+            );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn spawn_unix_with_etxtbsy_retry_retries_transient_busy_only() {
+            let mut busy_attempts = 0usize;
+            let value = spawn_unix_with_etxtbsy_retry(|| {
+                busy_attempts += 1;
+                if busy_attempts < 3 {
+                    Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+                } else {
+                    Ok(42usize)
+                }
+            })
+            .expect("transient ETXTBSY should succeed on retry");
+            assert_eq!(value, 42);
+            assert_eq!(busy_attempts, 3);
+
+            let mut not_found_attempts = 0usize;
+            let err = spawn_unix_with_etxtbsy_retry::<()>(|| {
+                not_found_attempts += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            })
+            .expect_err("non-ETXTBSY error must fail immediately");
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+            assert_eq!(not_found_attempts, 1);
+
+            let mut persistent_busy_attempts = 0usize;
+            let err = spawn_unix_with_etxtbsy_retry::<()>(|| {
+                persistent_busy_attempts += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+            })
+            .expect_err("persistent ETXTBSY must exhaust bounded retries");
+            assert_eq!(err.kind(), std::io::ErrorKind::ExecutableFileBusy);
+            assert_eq!(persistent_busy_attempts, 9);
         }
     }
 
@@ -26284,11 +26331,7 @@ mod tests {
             let tool = GrepTool::new(temp.path());
             let path = format!("agent://{}/findings/0/path", accepted.id);
             let read = ReadTool::new(temp.path())
-                .execute(
-                    "standalone-result",
-                    serde_json::json!({"path":path}),
-                    None,
-                )
+                .execute("standalone-result", serde_json::json!({"path":path}), None)
                 .await
                 .unwrap();
             assert!(get_text(&read.content).contains("src/needle.rs"));
@@ -26466,7 +26509,8 @@ mod tests {
                 .unwrap()
                 .set_dir_for_tests(root.path().join("second"));
             let original = publish_direct_agent_resource(&first, "shared", "original needle");
-            let replacement = publish_direct_agent_resource(&second, "shared", "replacement needle");
+            let replacement =
+                publish_direct_agent_resource(&second, "shared", "replacement needle");
             assert_eq!(original.id, replacement.id);
             let calls = Arc::new(AtomicUsize::new(0));
             let observed = Arc::clone(&calls);
@@ -26474,8 +26518,12 @@ mod tests {
                 let first = observed.fetch_add(1, Ordering::SeqCst) == 0;
                 Box::pin(async move {
                     Some(
-                        if first { "first-session" } else { "second-session" }
-                            .to_string(),
+                        if first {
+                            "first-session"
+                        } else {
+                            "second-session"
+                        }
+                        .to_string(),
                     )
                 })
             }));
@@ -26526,7 +26574,9 @@ mod tests {
                 match name {
                     "read" => serde_json::json!({"path":path}),
                     "grep" => serde_json::json!({"pattern":"needle", "path":path}),
-                    "bash" => serde_json::json!({"command":"printf forbidden > started", "background":true}),
+                    "bash" => {
+                        serde_json::json!({"command":"printf forbidden > started", "background":true})
+                    }
                     _ => unreachable!("fixture tool"),
                 }
             };
@@ -26556,14 +26606,22 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert!(query_error.to_string().contains("PI_JOBS_SESSION_UNAVAILABLE"));
+            assert!(
+                query_error
+                    .to_string()
+                    .contains("PI_JOBS_SESSION_UNAVAILABLE")
+            );
             let bash_error = registry
                 .get("bash")
                 .unwrap()
                 .execute("unavailable-shell", request("bash"), None)
                 .await
                 .unwrap_err();
-            assert!(bash_error.to_string().contains("PI_JOBS_SESSION_UNAVAILABLE"));
+            assert!(
+                bash_error
+                    .to_string()
+                    .contains("PI_JOBS_SESSION_UNAVAILABLE")
+            );
 
             for name in ["read", "grep", "bash"] {
                 scope.bind(Arc::new(|| Box::pin(futures::future::pending())));
@@ -26671,11 +26729,8 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","stopReason":
         asupersync::test_utils::run_test(|| async {
             let root = tempfile::tempdir().unwrap();
             let owner = format!("direct-shell-{}", uuid::Uuid::new_v4());
-            let mut registry = direct_agent_resource_registry(
-                root.path(),
-                &owner,
-                &root.path().join("hub"),
-            );
+            let mut registry =
+                direct_agent_resource_registry(root.path(), &owner, &root.path().join("hub"));
             registry.push(Box::new(BashTool::with_artifact_root(
                 root.path(),
                 root.path(),
@@ -27133,6 +27188,59 @@ printf '%s\n' '{"type":"agent_end","messages":[{"role":"assistant","stopReason":
                     || text.to_lowercase().contains("no results"),
                 "expected no-match indication, got: {text}"
             );
+        });
+    }
+
+    #[test]
+    fn grep_renders_late_matches_and_edit_anchors_in_large_files() {
+        asupersync::test_utils::run_test(|| async {
+            for backend in [SearchBackend::Inproc, SearchBackend::External] {
+                if backend == SearchBackend::External && !rg_available() {
+                    continue;
+                }
+                let tmp = tempfile::tempdir().unwrap();
+                let log = tmp.path().join("large.txt");
+                let mut writer = std::io::BufWriter::new(std::fs::File::create(&log).unwrap());
+                for _ in 0..200_000 {
+                    writer
+                        .write_all(b"completed compilation of a dependency in the project\r\n")
+                        .unwrap();
+                }
+                writer
+                    .write_all(b"before\r\nneedle one\r\nbetween\r\nneedle two\r\nafter")
+                    .unwrap();
+                writer.flush().unwrap();
+                drop(writer);
+                assert!(std::fs::metadata(&log).unwrap().len() > 10 * 1024 * 1024);
+                let tool = GrepTool::with_backend(tmp.path(), backend);
+                for (path, hashline) in [("large.txt", false), (".", true)] {
+                    let out = tool
+                        .execute(
+                            "large-log",
+                            serde_json::json!({
+                                "pattern": "needle", "path": path, "context": 1, "hashline": hashline
+                            }),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    let text = get_text(&out.content);
+                    let mut expected = Vec::new();
+                    for (idx, line) in ["before", "needle one", "between", "needle two", "after"]
+                        .iter()
+                        .enumerate()
+                    {
+                        let tag = if hashline {
+                            format_hashline_tag(200_000 + idx, line)
+                        } else {
+                            (200_001 + idx).to_string()
+                        };
+                        let sep = if line.starts_with("needle") { ':' } else { '-' };
+                        expected.push(format!("large.txt{sep}{tag}{sep} {line}"));
+                    }
+                    assert_eq!(text, expected.join("\n"), "{backend:?} {path}");
+                }
+            }
         });
     }
 

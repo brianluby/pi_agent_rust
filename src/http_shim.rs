@@ -60,7 +60,7 @@ function __pi_http_clone_body_chunk(chunk) {
   return new Uint8Array(view);
 }
 
-function __pi_http_chunks_to_base64(chunks) {
+function __pi_http_join_bytes(chunks) {
   const parts = chunks.map((chunk) => __pi_http_to_uint8(chunk));
   const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
   const merged =
@@ -73,7 +73,11 @@ function __pi_http_chunks_to_base64(chunks) {
     merged.set(part, offset);
     offset += part.byteLength;
   }
+  return merged;
+}
 
+function __pi_http_chunks_to_base64(chunks) {
+  const merged = __pi_http_join_bytes(chunks);
   if (typeof globalThis.__pi_base64_encode_bytes_native === 'function') {
     return __pi_base64_encode_bytes_native(merged);
   }
@@ -254,13 +258,22 @@ class IncomingMessage extends Readable {
       this._reader = reader;
       // Hold one owned reader, but pull only when the consumer asks. A pause
       // during read() is safe: push() retains the returned frame in the queue.
-      while (await this._waitForRead()) {
-        const { done, value } = await reader.read();
-        if (this._destroyed) break;
-        if (done) { this._finish(); break; }
-        onActivity();
-        this.push(__pi_http_clone_body_chunk(value));
-      }
+      const delivery = (async () => {
+        while (await this._waitForRead()) {
+          if (this._destroyed) break;
+          const { done, value } = await reader.read();
+          if (this._destroyed) break;
+          if (done) { this._finish(); break; }
+          onActivity();
+          this.push(__pi_http_clone_body_chunk(value));
+        }
+      })();
+      // An abort after headers can error the Web body while delivery waits
+      // for demand. Observe that failure without pulling. Successful closure
+      // still waits for delivery of the final buffered frame.
+      const closed = reader.closed;
+      if (closed) await Promise.race([delivery, closed.then(() => delivery)]);
+      else await delivery;
     } catch (error) {
       if (!this._destroyed) this.destroy(error);
     } finally {
@@ -273,13 +286,81 @@ class IncomingMessage extends Readable {
 
 // ─── ClientRequest ───────────────────────────────────────────────────────────
 
+const __pi_http_request_limit = Number(globalThis.__pi_fetch_max_request_bytes);
+
+function __pi_http_digit_values(alphabet) {
+  const values = new Int8Array(256).fill(-1);
+  for (let i = 0; i < alphabet.length; i++) values[alphabet.charCodeAt(i)] = i;
+  return values;
+}
+const __pi_http_base64_values = __pi_http_digit_values('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/');
+__pi_http_base64_values[45] = 62; // '-'
+__pi_http_base64_values[95] = 63; // '_'
+const __pi_http_hex_values = __pi_http_digit_values('0123456789abcdef');
+for (let i = 0; i < 6; i++) __pi_http_hex_values[65 + i] = 10 + i;
+
+// Node decodes base64/hex strings as low bytes of UTF-16 code units. Count
+// before allocating: a small decoded body can have arbitrarily much padding
+// or ignored input, which we never need to normalize into a second string.
+function __pi_http_decode_upload(text, encoding, remaining) {
+  if (encoding === 'base64' || encoding === 'base64url') {
+    let count = 0;
+    for (let i = 0; i < text.length; i++) {
+      const byte = text.charCodeAt(i) & 255;
+      if (byte === 61) break;
+      if (__pi_http_base64_values[byte] < 0) continue;
+      count++;
+      if (Math.floor(count * 3 / 4) > remaining) return null;
+    }
+    const bytes = new Uint8Array(Math.floor(count * 3 / 4));
+    let bits = 0, carry = 0, offset = 0;
+    for (let i = 0; offset < bytes.length; i++) {
+      const digit = __pi_http_base64_values[text.charCodeAt(i) & 255];
+      if (digit < 0) continue;
+      carry = (carry << 6) | digit;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        bytes[offset++] = (carry >>> bits) & 255;
+      }
+    }
+    return bytes;
+  }
+  if (encoding === 'hex') {
+    let count = 0;
+    while (count < text.length && __pi_http_hex_values[text.charCodeAt(count) & 255] >= 0) {
+      count++;
+      if (Math.floor(count / 2) > remaining) return null;
+    }
+    const bytes = new Uint8Array(Math.floor(count / 2));
+    for (let i = 0; i < bytes.length; i++) {
+      const high = __pi_http_hex_values[text.charCodeAt(i * 2) & 255];
+      const low = __pi_http_hex_values[text.charCodeAt(i * 2 + 1) & 255];
+      bytes[i] = (high << 4) | low;
+    }
+    return bytes;
+  }
+  if (!Buffer.isEncoding(encoding)) {
+    throw Object.assign(new TypeError('Unknown encoding: ' + encoding), { code: 'ERR_UNKNOWN_ENCODING' });
+  }
+  const wide = ['ucs2', 'ucs-2', 'utf16le', 'utf-16le'].includes(encoding);
+  return text.length * (wide ? 2 : 1) > remaining ? null : Buffer.from(text, encoding);
+}
+
 class ClientRequest extends HttpEventEmitter {
   constructor(options, callback) {
     super();
     this._options = options;
     this._body = [];
+    this._bodyBlocks = [];
+    this._bodySize = 0;
+    this._bodyPresent = false;
+    this._binaryBody = false;
+    this._bodyError = null;
     this._ended = false;
     this._sent = false;
+    this._finished = false;
+    this._abortError = null;
     this._aborted = false;
     this._closed = false;
     this.destroyed = false;
@@ -304,22 +385,104 @@ class ClientRequest extends HttpEventEmitter {
     }
   }
 
-  write(chunk) {
-    if (!this._ended && !this._aborted) {
-      this._body.push(
-        __pi_http_is_binary_chunk(chunk)
-          ? __pi_http_clone_body_chunk(chunk)
-          : String(chunk)
-      );
+  get writableEnded() { return this._ended; }
+  get writableFinished() { return this._finished; }
+
+  _completeWrite(callback, error) {
+    if (typeof callback !== 'function') return;
+    queueMicrotask(() => {
+      const failure = error || this._bodyError || this._abortError;
+      if (failure) callback(failure);
+      else callback();
+    });
+  }
+
+  write(chunk, encoding, callback) {
+    if (typeof encoding === 'function') callback = encoding;
+    if (this._bodyError || this._aborted) {
+      this._completeWrite(callback, this._bodyError || this._abortError);
+      return false;
     }
+    if (this._ended) {
+      const error = Object.assign(new Error('write after end'), { code: 'ERR_STREAM_WRITE_AFTER_END' });
+      this._completeWrite(callback, error);
+      if (!this._closed) queueMicrotask(() => this.destroy(error));
+      return false;
+    }
+    const borrowed = __pi_http_is_binary_chunk(chunk);
+    const encodingName = typeof chunk === 'string' && typeof encoding === 'string' ? encoding.toLowerCase() : '';
+    const encoded = !!encodingName && encodingName !== 'utf8' && encodingName !== 'utf-8';
+    const binary = borrowed || encoded;
+    const remaining = Number.isSafeInteger(__pi_http_request_limit) && __pi_http_request_limit > 0
+      ? __pi_http_request_limit - this._bodySize : -1;
+    let part = borrowed ? __pi_http_to_uint8(chunk) : encoded
+      ? __pi_http_decode_upload(chunk, encodingName, remaining) : String(chunk);
+    // Count before copying. PiJS Buffer.byteLength encodes the entire string
+    // and could allocate a second oversized buffer merely to reject a write.
+    let size = part === null ? Infinity : binary ? part.byteLength : part.length;
+    let loneSurrogate = false;
+    if (!binary && size <= remaining && /[^\x00-\x7f]/.test(part)) {
+      size = 0;
+      for (const character of part) {
+        const point = character.codePointAt(0);
+        if (point >= 0xd800 && point <= 0xdfff) loneSurrogate = true;
+        size += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+        if (size > remaining) break;
+      }
+    }
+    if (size > remaining) {
+      const error = new RangeError('HTTP request body exceeds the configured byte limit');
+      error.code = 'ERR_PIJS_BODY_TOO_LARGE';
+      this._bodyError = error;
+      this._completeWrite(callback, error);
+      this._clearBody();
+      queueMicrotask(() => this.destroy(error));
+      return false;
+    }
+    this._bodyPresent = true;
+    this._binaryBody ||= binary;
+    if (size > 0) {
+      this._bodySize += size;
+      // Node encodes each write separately. Joining isolated surrogate halves
+      // across writes would change both their bytes and the counted length.
+      if (borrowed) part = __pi_http_clone_body_chunk(part);
+      else if (loneSurrogate) part = part.replace(/[\uD800-\uDFFF]/gu, '\uFFFD');
+      this._body.push(part);
+      // Release per-write objects as a group, including for one-byte uploads.
+      if (this._body.length === 1024) {
+        this._bodyBlocks.push(this._body.some(__pi_http_is_binary_chunk)
+          ? __pi_http_join_bytes(this._body) : this._body.join(''));
+        this._body.length = 0;
+      }
+    }
+    // Producers may wait for this write before supplying the next chunk or
+    // calling end(). Acknowledgement means the bounded collector owns it.
+    this._completeWrite(callback);
     return true;
   }
 
-  end(chunk, _encoding, callback) {
+  _clearBody() {
+    this._body.length = 0;
+    this._bodyBlocks.length = 0;
+    this._bodySize = 0;
+    this._bodyPresent = false;
+    this._binaryBody = false;
+  }
+
+  end(chunk, encoding, callback) {
     if (typeof chunk === 'function') { callback = chunk; chunk = undefined; }
-    if (typeof _encoding === 'function') { callback = _encoding; }
-    if (chunk) this.write(chunk);
-    if (typeof callback === 'function') this.once('finish', callback);
+    if (typeof encoding === 'function') { callback = encoding; encoding = undefined; }
+    if (chunk) this.write(chunk, encoding);
+    if (typeof callback === 'function') {
+      if (this._finished) queueMicrotask(() => callback());
+      else if (this._closed) this._completeWrite(callback);
+      else {
+        const onFinish = () => { this.removeListener('close', onClose); callback(); };
+        const onClose = () => { this.removeListener('finish', onFinish); this._completeWrite(callback); };
+        this.once('finish', onFinish);
+        this.once('close', onClose);
+      }
+    }
 
     this._ended = true;
     this._send();
@@ -333,10 +496,12 @@ class ClientRequest extends HttpEventEmitter {
 
   destroy(error) {
     if (this._aborted || this._closed) return this;
+    error = this._bodyError || error;
     this._aborted = true;
+    this._abortError = error || Object.assign(new Error('Request destroyed'), { code: 'ERR_STREAM_DESTROYED' });
     this.destroyed = true;
     this._clearTimeout();
-    this._body.length = 0;
+    this._clearBody();
     // User callbacks can throw while cancelling or reporting an error. The
     // transport and both lifecycle notifications must still be finalized.
     try { this._controller.abort(error); } finally {
@@ -357,7 +522,7 @@ class ClientRequest extends HttpEventEmitter {
     this._closed = true;
     this.destroyed = true;
     this._responseBody = null;
-    this._body.length = 0;
+    this._clearBody();
     this._clearTimeout();
     this.emit('close');
   }
@@ -403,7 +568,7 @@ class ClientRequest extends HttpEventEmitter {
   }
 
   _send() {
-    if (this._aborted || this._sent) {
+    if (this._aborted || this._sent || this._bodyError) {
       return;
     }
     this._sent = true;
@@ -418,15 +583,6 @@ class ClientRequest extends HttpEventEmitter {
     const headers = { ...this._headers };
 
     const method = (opts.method || 'GET').toUpperCase();
-    const request = { url, method, headers };
-    if (this._body.length > 0) {
-      const hasBinaryChunk = this._body.some((chunk) => __pi_http_is_binary_chunk(chunk));
-      if (hasBinaryChunk) {
-        request.body_bytes = __pi_http_chunks_to_base64(this._body);
-      } else {
-        request.body = this._body.join('');
-      }
-    }
     // Reuse global fetch so requests and response streams share the same host
     // capability checks, cancellation, deadlines, and virtual loopback routing.
     if (typeof globalThis.pi === 'object' && typeof globalThis.pi.http === 'function') {
@@ -437,9 +593,20 @@ class ClientRequest extends HttpEventEmitter {
         }
         const signal = opts.signal ? AbortSignal.any([this._controller.signal, opts.signal]) : this._controller.signal;
         this._armTimeout();
-        const body = request.body_bytes !== undefined ? __pi_http_decode_body_bytes(request.body_bytes) : request.body;
+        const chunks = this._bodyBlocks.concat(this._body);
+        const body = !this._bodyPresent ? undefined : this._binaryBody
+          ? __pi_http_join_bytes(chunks) : chunks.join('');
+        this._clearBody();
         const fetchHttp = globalThis.__pi_fetch_for_node_http || globalThis.fetch;
-        Promise.resolve(fetchHttp(url, { method, headers, body, signal, timeout: this._timeoutMs || undefined })).then(async (response) => {
+        const dispatch = fetchHttp(url, { method, headers, body, signal, timeout: this._timeoutMs || undefined });
+        // Previously queued write callbacks must settle before finish. Schedule
+        // finish before a synchronously available response can reach observers.
+        queueMicrotask(() => {
+          if (this._aborted) return;
+          this._finished = true;
+          try { this.emit('finish'); } catch (error) { this.destroy(error); }
+        });
+        Promise.resolve(dispatch).then(async (response) => {
           if (this._aborted) { if (response.body) await response.body.cancel(); return; }
           // Take ownership before any header iterator or response listener
           // executes. A throw before getReader() used to orphan the body.
@@ -462,7 +629,6 @@ class ClientRequest extends HttpEventEmitter {
         }).catch((error) => {
           if (!this._aborted) this.destroy(error instanceof Error ? error : new Error(String(error)));
         }).finally(() => this._clearTimeout());
-        this._body.length = 0;
       } catch (err) {
         this._clearTimeout();
         // http.get(...).on('error', ...) must be able to observe preflight
@@ -475,9 +641,6 @@ class ClientRequest extends HttpEventEmitter {
       queueMicrotask(() => this.destroy(new Error('HTTP requests require pi.http() hostcall')));
       return;
     }
-
-    try { this.emit('finish'); }
-    catch (error) { queueMicrotask(() => this.destroy(error)); }
   }
 
   _handleResponse(result) {

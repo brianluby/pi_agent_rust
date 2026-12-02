@@ -71,7 +71,117 @@ with a clear error message identifying the unsupported call.
 |--------|-----------|-------------|-------|
 | `node:net` | `createConnection` (stub), `Socket` (stub) | `createServer` | Stubbed sockets (no network I/O); use `pi.http()` |
 | `node:readline` | Stream-backed `createInterface`, line/close/error events, async iteration, `promises.createInterface` | Terminal editing and history | Reads UTF-8 protocol lines from supplied streams; console questions keep the `pi.ui('input')` fallback |
+| `node:zlib` | Whole-buffer gzip/gunzip; incremental gzip, deflate and raw-deflate Transform streams | Brotli, whole-buffer deflate/inflate, dictionaries and custom codec strategies | Native bounded codecs; see Streaming compression |
 | `node:timers` and global timers | Timeout handles, shared cancellation, `ref`, `unref`, `hasRef`, `refresh`, `close`, numeric coercion | Control over the host process's lifetime | Deterministic host scheduler; handles keep their original owner and session provenance |
+
+### Mixing Node and Web streams
+
+`node:stream`'s `pipeline()`, `stream.promises.pipeline()`, and
+`node:stream/promises`'s `pipeline()` accept Web `ReadableStream`,
+`WritableStream`, and `TransformStream` stages alongside Node streams and
+their adapters. The first stage must be readable, the last writable, and
+intermediate stages must provide both sides. Iterable and async iterable
+sources are also accepted.
+
+```javascript
+import { PassThrough } from "node:stream";
+import { pipeline } from "node:stream/promises";
+
+const values = [];
+const source = new ReadableStream({
+  start(controller) {
+    controller.enqueue({ text: "hello" });
+    controller.close();
+  },
+});
+const upper = new TransformStream({
+  transform(value, controller) {
+    controller.enqueue({ text: value.text.toUpperCase() });
+  },
+});
+const sink = new WritableStream({
+  write(value) { values.push(value); },
+});
+await pipeline(source, new PassThrough({ objectMode: true }), upper, sink);
+```
+
+Automatic Web adapters preserve non-null values and typed-array views. Use
+`objectMode: true` on Node stages that carry objects. A `null` chunk fails with
+`ERR_STREAM_NULL_VALUES` because Node reserves `null` for end-of-stream.
+The callback form returns the original final stage immediately; both promise
+forms resolve to that same stage after completion.
+
+Locked or reused Web endpoints and incompatible stage roles are rejected
+before acquiring Web readers or writers. The promise forms accept a final
+`{ signal }` option. Failure or cancellation tears down the owned adapters,
+cancels readable sides, aborts writable sides, and waits for their cleanup and
+lock release before settling. An already-aborted signal does not acquire new
+Web locks. Function stages and `end: false` remain unsupported.
+
+### Streaming compression
+
+Extensions can use `CompressionStream` and `DecompressionStream` directly or
+import them from `node:stream/web`. Both accept `"gzip"`, `"deflate"`
+(the zlib-wrapped format), and `"deflate-raw"`. Their writable sides accept
+`ArrayBuffer` and typed-array/DataView chunks; their readable sides emit
+`Uint8Array` chunks. Buffer views retain their byte offset and length.
+
+`node:zlib` provides `createGzip`, `createGunzip`, `createDeflate`,
+`createInflate`, `createDeflateRaw`, and `createInflateRaw`, with matching
+`Gzip`, `Gunzip`, `Deflate`, `Inflate`, `DeflateRaw`, and `InflateRaw`
+classes. These are real Node `Transform` streams: they accept strings and
+binary chunks, expose `bytesWritten`, and work with the callback and promise
+pipeline APIs, including mixed Web stages:
+
+```javascript
+import { Readable, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createGzip } from "node:zlib";
+
+const restored = [];
+await pipeline(
+  Readable.from(["first chunk ", "second chunk"]),
+  createGzip({ level: 6 }),
+  new DecompressionStream("gzip"),
+  new Writable({
+    write(chunk, encoding, callback) {
+      restored.push(chunk);
+      callback();
+    },
+  }),
+);
+console.log(Buffer.concat(restored).toString());
+```
+
+The native codec retains its compression window and advances incrementally.
+Each native operation consumes at most 64 KiB and emits at most 64 KiB; a
+paused reader holds the pending write acknowledgement. Web output queues use
+a 64 KiB high-water mark, while Node streams honor their readable and writable
+high-water marks. Every stream has cumulative limits of 16 MiB input and
+64 MiB output, with at most 32 active native codecs per runtime.
+`ERR_PI_COMPRESSION_LIMIT` reports an exceeded limit, including excessive
+decompression expansion.
+
+Node streaming options support `level` from -1 through 9, `chunkSize` from
+64 through 65,536 bytes (default 16,384), binary stream high-water marks,
+and `signal`. The `flush` option accepts `Z_NO_FLUSH`, `Z_SYNC_FLUSH`,
+or `Z_FULL_FLUSH`. Calling `stream.flush(kind, callback)` queues the flush
+after earlier writes; omitting `kind` selects `Z_FULL_FLUSH`. End-of-input
+always uses `Z_FINISH` and validates the final block and checksum.
+`finishFlush` values other than `Z_FINISH`, dictionaries, and non-default
+`windowBits`, `memLevel`, or `strategy` settings reject explicitly.
+
+Web decompression rejects truncated data, invalid checksums, trailing bytes,
+and concatenated gzip members. Node `Gunzip` accepts concatenated members,
+including a member boundary split across writes. Other decoders reject data
+after their stream terminator. `destroy()`, `close()`, pipeline cancellation,
+Web readable cancellation, and Web writable abortion release the native
+codec and settle any blocked write. Garbage collection and realm retirement
+also release retained native codec state.
+
+The existing sync, callback, and promise whole-buffer `gzip`/`gunzip` APIs
+remain available. Brotli and whole-buffer deflate/inflate APIs are not
+implemented.
 
 ### Reading subprocess protocol lines
 
@@ -517,7 +627,7 @@ repository gate.
 | Package | Key exports |
 |---------|-------------|
 | `node-pty` | Importable; `spawn` throws `ERR_PI_SHIM_UNSUPPORTED_OPERATION` (use `pi.exec` for subprocesses) |
-| `chokidar` | Importable; `watch` throws `ERR_PI_SHIM_UNSUPPORTED_OPERATION` (use `fs.watchFile` for stat polling) |
+| `chokidar` | Bounded recursive `watch` with `add`/`unwatch`/`getWatched`/`close`, change events, ignored paths, and write stability; see below |
 | `@xterm/headless` | `Terminal` |
 | `@xterm/addon-serialize` | `SerializeAddon` |
 | `turndown` | `TurndownService` |
@@ -525,6 +635,37 @@ repository gate.
 | `@mozilla/readability` | `Readability`, `isProbablyReaderable` |
 | `beautiful-mermaid` | `render` |
 | `jsdom` | `JSDOM` |
+
+### Recursive file watching with `chokidar`
+
+`chokidar.watch` composes the sandbox's authorized `fs.watch` and `fs.watchFile`
+metadata pollers. It watches literal files and directories recursively, including
+paths created after watching begins. The watcher emits `add`, `addDir`, `change`,
+`unlink`, `unlinkDir`, `ready`, `raw`, `all`, and `error` events, and supports
+`on`/`once`/`off`, `add`, `unwatch`, `getWatched`, and asynchronous `close`.
+
+Supported options include `cwd`, `depth`, `persistent`, `ignoreInitial`,
+`ignored` (predicates, regular expressions, or literal paths), `interval`,
+`atomic`, and `awaitWriteFinish`. The latter holds file notifications until the
+size is stable for `stabilityThreshold`, sampled at `pollInterval`; this covers
+`pi-watch`'s recursive watching and write-stability configuration. Every scan
+retains the scheduling extension's read authority, and closing one adapter
+preserves other callers' shared `fs.watchFile` listeners.
+
+Overlapping root watches by the same extension share a `fs.watchFile` poller.
+Its first registration determines that shared poller's interval and persistence;
+mixed settings can affect process liveness and discovery of recreated roots.
+The adapter's directory pollers and write-stability timer are separate, but the
+shared root poller does not yet track persistence per subscriber.
+
+This is bounded polling: short-lived changes entirely between polls may be
+missed. Each adapter accepts at most 64 roots and tracks at most 4,096 entries;
+it also shares the underlying filesystem watcher limits. Glob paths, binary
+interval tuning, permission-error suppression, and `followSymlinks: false`
+fail explicitly with `ERR_PI_SHIM_UNSUPPORTED_OPERATION`. Followed symlinks
+remain subject to read admission and cycle bounds. Scan failures emit an error
+and close owned resources rather than fabricating deletion events. Runtime
+reset invalidates old watcher handles and cancels their queued work.
 
 ### Observability Modules
 

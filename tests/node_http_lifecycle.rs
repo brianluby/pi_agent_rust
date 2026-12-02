@@ -1,6 +1,6 @@
 //! Terminal ownership for node:http relay requests (issue #270).
-//! The shared cases replace only fetch's I/O boundary. The final test also
-//! checks cancellation of a real `PiJS` streaming hostcall after headers.
+//! The shared cases replace fetch's I/O boundary and use a small upload limit.
+//! The runtime tests also check cancellation of `PiJS` streaming hostcalls after headers.
 
 use pi::extensions_js::PiJsRuntime;
 use pi::http_shim::NODE_HTTP_JS;
@@ -9,10 +9,14 @@ use serde_json::{Value, json};
 
 /// The shim's one transport lookup. In `PiJS` it names a frozen host global,
 /// so the cases run against a copy of the exact embedded module in which
-/// only this expression reads a global they can replace. The Node diagnostic
-/// makes the same substitution.
+/// this expression reads a global they can replace. The Node diagnostic
+/// uses the same transport and upload-limit substitutions.
 const TRANSPORT_LOOKUP: &str = "globalThis.__pi_fetch_for_node_http || globalThis.fetch";
 const CASE_TRANSPORT: &str = "globalThis.__httpLifecycleFetch";
+// Give the isolated module a small host upload limit so boundary cases
+// exercise the real accumulator without allocating a production-sized body.
+const REQUEST_LIMIT_LOOKUP: &str = "globalThis.__pi_fetch_max_request_bytes";
+const CASE_REQUEST_LIMIT: &str = "4096";
 
 // Also executed against the exact embedded module by the Node diagnostic.
 const LIFECYCLE_CASES_JS: &str = r"
@@ -69,6 +73,166 @@ globalThis.__httpLifecycleCases = async function(http) {
     return events;
   }
   try {
+    await run('callback-driven upload can supply another chunk and end', async () => {
+      let body, writes = 0, ends = 0;
+      globalThis.__httpLifecycleFetch = (_url, opts) => { body = opts.body; return new Promise(() => {}); };
+      const req = http.request('https://relay.invalid/', { method: 'POST' });
+      req.write('first', error => {
+        check(!error, 'first write acknowledged'); writes++;
+        req.write(' second', 'utf8', secondError => {
+          check(!secondError, 'second write acknowledged'); writes++;
+          req.end(' third', () => ends++);
+        });
+      });
+      check(!req.writableEnded && writes === 0, 'callback is asynchronous');
+      await flush();
+      check(body === 'first second third' && writes === 2 && ends === 1, 'producer completed');
+      check(req.writableEnded && req.writableFinished, 'upload reached finish before response headers');
+      req.destroy();
+    });
+    await run('queued write callbacks precede finish', async () => {
+      globalThis.__httpLifecycleFetch = () => new Promise(() => {});
+      const req = http.request('https://relay.invalid/', { method: 'POST' });
+      const order = [];
+      req.on('finish', () => order.push('finish'));
+      req.write('one', () => order.push('one'));
+      req.write('', () => order.push('empty'));
+      req.end('two', () => order.push('end'));
+      check(req.writableEnded && !req.writableFinished && !order.length, 'finish is deferred');
+      await flush();
+      check(order.join(',') === 'one,empty,finish,end', 'FIFO before finish, once each');
+      req.destroy();
+    });
+    await run('upload failures settle outstanding write and end callbacks', async () => {
+      for (const oversized of [false, true]) {
+        let fetches = 0;
+        globalThis.__httpLifecycleFetch = () => { fetches++; return new Promise(() => {}); };
+        const req = http.request('https://relay.invalid/', { method: 'POST' });
+        const events = observe(req), errors = [];
+        const reason = new Error('caller stopped upload');
+        req.write('prefix', e => errors.push(e));
+        if (oversized) req.write('x'.repeat(4096), e => errors.push(e));
+        else req.destroy(reason);
+        req.end(e => errors.push(e));
+        await flush();
+        const failure = oversized ? events.errors[0] : reason;
+        check(failure && errors.length === (oversized ? 3 : 2) && errors.every(e => e === failure),
+          'all pending producers receive the originating error');
+        check(!fetches && !req.writableFinished && events.closed === 1, 'failed prefix never sent');
+      }
+    });
+    await run('late writes and preflight failures wake callers', async () => {
+      globalThis.__httpLifecycleFetch = () => new Promise(() => {});
+      const req = http.request('https://relay.invalid/', { method: 'POST' });
+      observe(req);
+      req.end(); await flush();
+      let late, preflight;
+      check(!req.write('late', e => { late = e; }), 'late write rejected');
+      const invalid = http.request('https://relay.invalid/', { rejectUnauthorized: false });
+      const events = observe(invalid);
+      invalid.end(e => { preflight = e; });
+      await flush();
+      check(late?.code === 'ERR_STREAM_WRITE_AFTER_END', 'late producer notified');
+      check(preflight && preflight === events.errors[0] && events.closed === 1, 'end reports preflight error');
+    });
+    await run('encoded writes and final chunks deliver their original bytes', async () => {
+      let body;
+      globalThis.__httpLifecycleFetch = (_url, opts) => { body = opts.body; return new Promise(() => {}); };
+      const req = http.request('https://relay.invalid/', { method: 'POST' });
+      req.write('00fFa', 'hex');
+      req.write('41xx42', 'hex');
+      req.write(' /\n8 ? A=ignored', 'base64');
+      req.write('-_8', 'base64url');
+      req.write('A', 'base64');
+      req.write('\u0141Q==', 'base64');
+      req.write('\u0146\u0146', 'hex');
+      req.write('\u00e9', 'latin1');
+      req.write('Z', 'UTF-16LE');
+      req.end('w6k=', 'BASE64');
+      await flush();
+      check(body instanceof Uint8Array &&
+        Array.from(body).join(',') === '0,255,65,255,192,251,255,1,255,233,90,0,195,169',
+        'encodings, alphabet variants, padding and discarded tails match Node byte semantics');
+      req.destroy();
+    });
+    await run('upload quota counts decoded bytes for encoded text', async () => {
+      for (const overflow of [false, true]) {
+        let body, fetches = 0;
+        globalThis.__httpLifecycleFetch = (_url, opts) => {
+          body = opts.body; fetches++; return new Promise(() => {});
+        };
+        const req = http.request('https://relay.invalid/', { method: 'POST' });
+        const events = observe(req);
+        req.write('ff'.repeat(4095), 'hex');
+        if (overflow) req.end('A', 'ucs-2');
+        else req.end(' '.repeat(8192) + 'gA==', 'base64');
+        await flush();
+        if (overflow) {
+          check(fetches === 0 && events.errors[0]?.code === 'ERR_PIJS_BODY_TOO_LARGE', 'oversized decoded body rejected');
+        } else {
+          check(fetches === 1 && body.length === 4096 && body[0] === 255 && body[4095] === 128,
+            'large encoded representation fits the decoded byte quota');
+          req.destroy();
+        }
+      }
+    });
+    await run('unrecognized upload encoding leaves the request writable', async () => {
+      let body, failure;
+      globalThis.__httpLifecycleFetch = (_url, opts) => { body = opts.body; return new Promise(() => {}); };
+      const req = http.request('https://relay.invalid/', { method: 'POST' });
+      try { req.end('oops', 'unknown-codec'); } catch (error) { failure = error; }
+      check(failure?.code === 'ERR_UNKNOWN_ENCODING' && !req.writableEnded, 'bad codec rejected before state changes');
+      req.end('ok'); await flush();
+      check(body === 'ok', 'only subsequent valid data was sent');
+      req.destroy();
+    });
+    await run('oversized request writes stop before fetch or finish', async () => {
+      for (const oversized of [false, true]) {
+        let fetches = 0, finishes = 0;
+        globalThis.__httpLifecycleFetch = () => { fetches++; return Promise.resolve(response(null)); };
+        const req = http.request('https://relay.invalid/', { method: 'POST' });
+        const events = observe(req);
+        req.on('finish', () => finishes++);
+        if (!oversized) check(req.write('x'.repeat(4095)), 'valid prefix accepted');
+        const admitted = req.write(oversized ? new Uint8Array(4097) : '\u00e9');
+        check(!admitted && !req.write('ignored'), 'over-limit writes stop the producer');
+        req.end(); req.end(); await flush();
+        check(fetches === 0 && finishes === 0 && events.closed === 1, 'partial request never sent');
+        check(events.errors.length === 1 && events.errors[0].code === 'ERR_PIJS_BODY_TOO_LARGE', 'one body limit error');
+      }
+    });
+    await run('fragmented mixed upload preserves its exact byte limit and snapshot', async () => {
+      let received;
+      globalThis.__httpLifecycleFetch = (_url, options) => {
+        received = options.body;
+        return Promise.resolve(response(null));
+      };
+      const req = http.request('https://relay.invalid/', { method: 'POST' });
+      const events = observe(req);
+      const mutable = Uint8Array.of(222, 173);
+      check(req.write(mutable), 'initial binary write admitted');
+      mutable.fill(0);
+      for (let i = 0; i < 2046; i++) check(req.write('\u00e9'), 'UTF8 fragment admitted');
+      req.end(Uint8Array.of(190, 239)); await flush();
+      check(received instanceof Uint8Array && received.byteLength === 4096, 'exact limit accepted');
+      check(received[0] === 222 && received[1] === 173 && received[4094] === 190 && received[4095] === 239,
+        'binary chunks retain their original bytes');
+      check(received.subarray(2, 4094).every((byte, i) => byte === (i % 2 ? 169 : 195)), 'all text blocks preserved in order');
+      check(events.closed === 1 && events.errors.length === 0, 'successful upload closes normally');
+    });
+    await run('text upload encodes each write before joining chunks', async () => {
+      let received;
+      globalThis.__httpLifecycleFetch = (_url, options) => {
+        received = options.body;
+        return Promise.resolve(response(null));
+      };
+      const req = http.request('https://relay.invalid/', { method: 'POST' });
+      const events = observe(req);
+      req.write('\ufeff\ud83d'); req.write('\ude42'); req.end('\ud83d\ude42');
+      await flush();
+      check(received === '\ufeff\ufffd\ufffd\ud83d\ude42', 'isolated surrogates and the leading BOM preserve their encoded bytes');
+      check(events.closed === 1 && events.errors.length === 0, 'text upload completes');
+    });
     await run('HTTP events preserve once ordering and listener receiver', async () => {
       const req = http.request('https://relay.invalid/');
       const calls = [];
@@ -312,6 +476,52 @@ globalThis.__httpLifecycleCases = async function(http) {
         check(body.state.cancels === 1 && body.state.releases === 1 && !body.state.locked, 'cancel and release exactly once');
       });
     }
+    for (const consumeFirst of [false, true]) {
+      await run(`external abort retires an idle response (consumed=${consumeFirst})`, async () => {
+        const caller = new AbortController(), reason = new Error('relay owner cancelled');
+        let incoming, body, pulls = 0, closed = 0, ended = 0;
+        const bytes = [], errors = [];
+        globalThis.__httpLifecycleFetch = (_url, { signal }) => {
+          body = new ReadableStream({
+            start(c) { signal.addEventListener('abort', () => c.error(signal.reason), { once: true }); },
+            pull(c) { pulls++; c.enqueue(Uint8Array.of(42)); },
+          }, { highWaterMark: 0 });
+          return Promise.resolve(response(body));
+        };
+        const req = http.get('https://relay.invalid/', { signal: caller.signal }, res => {
+          incoming = res;
+          res.on('close', () => closed++); res.on('end', () => ended++);
+          res.on('error', error => errors.push(error));
+          if (consumeFirst) res.on('data', chunk => { bytes.push(...chunk); res.pause(); });
+        });
+        const events = observe(req);
+        try {
+          await flush();
+          check(body.locked && pulls === Number(consumeFirst), 'only requested frames are pulled');
+          caller.abort(reason); await flush();
+          check(events.errors.length === 1 && events.errors[0] === reason, 'request reports original abort');
+          check(errors.length === 1 && errors[0] === reason, 'response reports original abort');
+          check(events.closed === 1 && closed === 1 && ended === 0 && !incoming.complete, 'both owners closed without EOF');
+          check(!body.locked && pulls === Number(consumeFirst) && bytes.length === pulls, 'unlocked without draining');
+        } finally { req.destroy(); await flush(); }
+      });
+    }
+    await run('Web EOF preserves the final paused HTTP response frame', async () => {
+      const bytes = [];
+      const body = new ReadableStream({ start(c) { c.enqueue(Uint8Array.of(42)); c.close(); } });
+      let incoming;
+      globalThis.__httpLifecycleFetch = () => Promise.resolve(response(body));
+      const req = http.get('https://relay.invalid/', res => { incoming = res; });
+      const events = observe(req);
+      try {
+        await flush();
+        check(body.locked && !incoming.complete, 'waits for demand');
+        for await (const chunk of incoming) bytes.push(...chunk);
+        await flush();
+        check(bytes.join(',') === '42' && incoming.complete && !body.locked, 'final frame and EOF delivered');
+        check(events.closed === 1 && events.errors.length === 0, 'request closed once');
+      } finally { req.destroy(); await flush(); }
+    });
     await run('timeout closes a pending body and clears timer', async () => {
       const savedSet = globalThis.setTimeout, savedClear = globalThis.clearTimeout;
       const timers = new Map();
@@ -551,7 +761,9 @@ fn node_http_terminal_lifecycle_contract() {
     // ubs:ignore test fixture setup
     std::fs::write(
         &module,
-        NODE_HTTP_JS.replace(TRANSPORT_LOOKUP, CASE_TRANSPORT),
+        NODE_HTTP_JS
+            .replace(TRANSPORT_LOOKUP, CASE_TRANSPORT)
+            .replace(REQUEST_LIMIT_LOOKUP, CASE_REQUEST_LIMIT),
     )
     .expect("write module copy");
     futures::executor::block_on(async {
@@ -581,7 +793,7 @@ fn node_http_terminal_lifecycle_contract() {
                 .expect("results");
             if !result.is_null() {
                 let cases = result.as_array().expect("case array");
-                assert_eq!(cases.len(), 31, "all cases must finish: {result}");
+                assert_eq!(cases.len(), 44, "all cases must finish: {result}");
                 assert!(
                     cases.iter().all(|case| case["passed"] == true),
                     "lifecycle failure: {result}"
@@ -642,6 +854,64 @@ fn response_callback_failure_cancels_real_streaming_hostcall() {
         assert_eq!(
             result,
             json!({ "errors": ["consumer rejected response"], "closed": 1 })
+        );
+        assert!(runtime.drain_hostcall_requests().is_empty());
+    });
+}
+
+#[test]
+fn caller_abort_after_headers_retires_unread_http_response_and_hostcall() {
+    futures::executor::block_on(async {
+        let runtime = PiJsRuntime::with_clock(DeterministicClock::new(0))
+            .await
+            .expect("runtime");
+        runtime
+            .eval(
+                r"
+                globalThis.caller = new AbortController();
+                globalThis.events = { request: [], response: [] };
+                import('node:http').then(http => {
+                    const req = http.get('https://relay.example/stream', { signal: caller.signal }, res => {
+                        events.response.push(res.statusCode);
+                        res.on('error', e => events.response.push(e.message));
+                        res.on('end', () => events.response.push('end'));
+                        res.on('close', () => events.response.push('close'));
+                    });
+                    req.on('error', e => events.request.push(e.message));
+                    req.on('close', () => events.request.push('close'));
+                });
+                ",
+            )
+            .await
+            .expect("start request");
+        runtime.drain_microtasks().await.expect("enqueue request");
+        let requests = runtime.drain_hostcall_requests();
+        assert_eq!(requests.len(), 1);
+        let id = &requests[0].call_id;
+        runtime.complete_hostcall(
+            id,
+            HostcallOutcome::StreamChunk {
+                sequence: 0,
+                chunk: json!({ "status": 200, "headers": {} }),
+                is_final: false,
+            },
+        );
+        runtime.tick().await.expect("deliver headers");
+        runtime.drain_microtasks().await.expect("pause at headers");
+        assert!(runtime.is_hostcall_active(id));
+        assert_eq!(
+            runtime.get_global_json("events").await.expect("headers"),
+            json!({ "request": [], "response": [200] })
+        );
+        runtime
+            .eval("caller.abort(new Error('caller stopped'));")
+            .await
+            .expect("abort without starting a body read");
+        runtime.drain_microtasks().await.expect("settle abort");
+        assert!(!runtime.is_hostcall_active(id));
+        assert_eq!(
+            runtime.get_global_json("events").await.expect("events"),
+            json!({ "request": ["caller stopped", "close"], "response": [200, "caller stopped", "close"] })
         );
         assert!(runtime.drain_hostcall_requests().is_empty());
     });

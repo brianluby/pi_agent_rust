@@ -51,7 +51,7 @@ use crate::agent_cx::AgentCx;
 use crate::auth::AuthStorage;
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::model::{AssistantMessageEvent, ContentBlock};
+use crate::model::ContentBlock;
 use crate::models::{ModelEntry, ModelRegistry};
 #[cfg(test)]
 use crate::provider::StreamOptions;
@@ -323,7 +323,9 @@ impl AcpOutput {
             return Err(Error::session("ACP output is closed to new prompts"));
         }
         if state.prompts.contains_key(&session_id) || state.mode_changes.contains(&session_id) {
-            return Err(Error::session("ACP session already has an active prompt or mode change"));
+            return Err(Error::session(
+                "ACP session already has an active prompt or mode change",
+            ));
         }
         if self.shared.files.has_write(&session_id) {
             return Err(Error::session(
@@ -536,7 +538,10 @@ impl AcpOutput {
         let drain = async {
             loop {
                 let settled = {
-                    let state = self.shared.state.lock()
+                    let state = self
+                        .shared
+                        .state
+                        .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state.prompts.is_empty() && state.mode_changes.is_empty()
                 };
@@ -635,6 +640,11 @@ struct AcpSessionState {
     cwd: PathBuf,
     /// Effective settings admitted when this session was constructed.
     config: Arc<Config>,
+    /// Plan review policy from the admitted workspace and explicit host flags.
+    /// Ordinary editor tool permissions remain independent of this decision.
+    plan_auto_approve: bool,
+    /// The prompt owner carries automatic model-role authority with its SDK handle.
+    plan_models: planning::ModelRoles,
     global_dir: PathBuf,
     /// Remains reachable during a turn so EOF/exit can close external tools.
     mcp: Option<Arc<mcp::SessionMcp>>,
@@ -685,6 +695,10 @@ pub struct AcpLaunchOptions {
     pub smol: Option<String>,
     pub slow: Option<String>,
     pub plan: Option<String>,
+    /// Explicit startup intent, applied before extensions or editor prompts.
+    pub plan_mode: bool,
+    /// Approve exact native proposals without a separate plan-review dialog.
+    pub plan_yolo: bool,
     pub advisor: Option<String>,
 }
 
@@ -723,6 +737,8 @@ impl AcpLaunchOptions {
             smol: cli.smol.clone(),
             slow: cli.slow.clone(),
             plan: cli.plan.clone(),
+            plan_mode: cli.plan_mode,
+            plan_yolo: cli.plan_yolo,
             advisor: cli.advisor.clone(),
         }
     }
@@ -776,6 +792,8 @@ impl AcpLaunchOptions {
         cli.smol.clone_from(&self.smol);
         cli.slow.clone_from(&self.slow);
         cli.plan.clone_from(&self.plan);
+        cli.plan_mode = self.plan_mode;
+        cli.plan_yolo = self.plan_yolo;
         cli.advisor.clone_from(&self.advisor);
         Ok(cli)
     }
@@ -1351,12 +1369,32 @@ async fn run_with_input(
                             Some(&permission_client),
                         ) {
                             Ok((session_id, mut state)) => {
+                                if let Err(error) =
+                                    planning::initialize_launch(&mut state, &options, &cx).await
+                                {
+                                    let _ = out_tx.send(json_rpc_error(
+                                        id,
+                                        INVALID_PARAMS,
+                                        format!("Cannot initialize session planning: {error}"),
+                                    ));
+                                    continue;
+                                }
                                 if let Err(error) = boot_acp_extensions(&mut state, &options).await
                                 {
                                     let _ = out_tx.send(json_rpc_error(
                                         id,
                                         INTERNAL_ERROR,
                                         format!("Cannot load ACP extensions: {error}"),
+                                    ));
+                                    continue;
+                                }
+                                if let Err(error) =
+                                    planning::initialize_models(&mut state, &cx).await
+                                {
+                                    let _ = out_tx.send(json_rpc_error(
+                                        id,
+                                        INVALID_PARAMS,
+                                        format!("Cannot select session planning model: {error}"),
                                     ));
                                     continue;
                                 }
@@ -1441,7 +1479,8 @@ async fn run_with_input(
                             continue;
                         };
 
-                        let mut prompt_command = match commands::context_from_prompt(prompt_blocks) {
+                        let mut prompt_command = match commands::context_from_prompt(prompt_blocks)
+                        {
                             Ok(Some(command)) => Some(command),
                             Ok(None) => match mcp::command_from_prompt(prompt_blocks) {
                                 Ok(command) => command.map(commands::PromptCommand::Mcp),
@@ -1767,9 +1806,16 @@ async fn run_with_input(
 
                     "session/set_mode" => {
                         planning::dispatch(
-                            &request.params, id, false, initialized.load(Ordering::SeqCst),
-                            &sessions, &cx, &out_tx, &options.runtime_handle,
-                        ).await;
+                            &request.params,
+                            id,
+                            false,
+                            initialized.load(Ordering::SeqCst),
+                            &sessions,
+                            &cx,
+                            &out_tx,
+                            &options.runtime_handle,
+                        )
+                        .await;
                     }
 
                     // Dynamic, per-session model switch (#105). Switches the live
@@ -1847,9 +1893,16 @@ async fn run_with_input(
                     "session/set_config_option" => {
                         if config_option_id(&request.params) == Some("mode") {
                             planning::dispatch(
-                                &request.params, id, true, initialized.load(Ordering::SeqCst),
-                                &sessions, &cx, &out_tx, &options.runtime_handle,
-                            ).await;
+                                &request.params,
+                                id,
+                                true,
+                                initialized.load(Ordering::SeqCst),
+                                &sessions,
+                                &cx,
+                                &out_tx,
+                                &options.runtime_handle,
+                            )
+                            .await;
                             continue;
                         }
                         let session_id = request
@@ -2364,8 +2417,32 @@ fn handle_initialize() -> Value {
 
 fn acp_model_registry(options: &AcpOptions) -> ModelRegistry {
     let mut registry = options.model_registry.clone();
-    registry.merge_missing_entries(options.available_models.clone());
+    // A supplied catalog may add host models, but must not resurrect rows
+    // removed from an extension's authoritative provider snapshot.
+    let host_entries = options
+        .available_models
+        .iter()
+        .filter(|entry| !registry.extension_provider_was_registered(&entry.model.provider))
+        .cloned()
+        .collect();
+    registry.merge_missing_entries(host_entries);
     registry
+}
+
+fn admitted_acp_model_choices(
+    options: &AcpOptions,
+    registry: &ModelRegistry,
+    cwd: &std::path::Path,
+) -> Vec<ModelEntry> {
+    crate::app::model_choices_for_workspace(
+        registry
+            .refresh_model_choices(&options.available_models, false)
+            .into_iter()
+            .cloned()
+            .collect(),
+        &options.config,
+        cwd,
+    )
 }
 
 /// ACP's admitted catalog retains its order for automatic selection. Explicit
@@ -2375,23 +2452,20 @@ fn acp_automatic_fallback(
     registry: &ModelRegistry,
     cwd: &std::path::Path,
 ) -> crate::app::AutomaticModelFallback {
-    let available_models = crate::app::model_choices_for_workspace(
-        options.available_models.clone(),
-        &options.config,
-        cwd,
-    );
+    let available_models = admitted_acp_model_choices(options, registry, cwd);
     let preferred = options
         .config
         .default_provider
         .as_deref()
         .and_then(|provider| {
-            let exact_provider_exists = registry.models().iter().any(|entry| {
-                entry
-                    .model
-                    .provider
-                    .trim()
-                    .eq_ignore_ascii_case(provider.trim())
-            });
+            let exact_provider_exists = registry.extension_provider_was_registered(provider)
+                || registry.models().iter().any(|entry| {
+                    entry
+                        .model
+                        .provider
+                        .trim()
+                        .eq_ignore_ascii_case(provider.trim())
+                });
             available_models.iter().find(|entry| {
                 if exact_provider_exists {
                     entry
@@ -2404,9 +2478,7 @@ fn acp_automatic_fallback(
                 }
             })
         });
-    let model_entry = preferred
-        .or_else(|| available_models.first())
-        .and_then(|entry| registry.find(&entry.model.provider, &entry.model.id));
+    let model_entry = preferred.or_else(|| available_models.first()).cloned();
     let warning = if preferred.is_none() {
         options
             .config
@@ -2455,17 +2527,16 @@ fn resolve_acp_selection(
     let mut registry = acp_model_registry(options);
     let mut scoped_models = Vec::new();
     if let Some((provider, model)) = session.effective_model_for_current_path() {
-        let entry = crate::models::resolve_model_entry(registry.models(), &provider, &model)
-            .ok_or_else(|| {
-                Error::provider(
-                    "acp",
-                    format!(
-                        "Saved session model is not registered: {provider}/{model}. \
-                         Restore that provider's model registration or choose a registered \
-                         model in a new session; use pi --list-models to inspect the catalog."
-                    ),
-                )
-            })?;
+        let entry = registry.resolve(&provider, &model).ok_or_else(|| {
+            Error::provider(
+                "acp",
+                format!(
+                    "Saved session model is not registered: {provider}/{model}. \
+                     Restore that provider's model registration or choose a registered \
+                     model in a new session; use pi --list-models to inspect the catalog."
+                ),
+            )
+        })?;
         cli.provider = Some(provider);
         cli.model = Some(model);
         // A launch option configures new conversations, never the loaded branch.
@@ -2567,11 +2638,7 @@ fn build_acp_system_prompt(
 /// submit_plan is installed by the native SDK only after entering plan mode,
 /// bound to this session's exact review owner. Every tool still reaches the
 /// editor's ordinary permission hook; answering a form grants no permission.
-fn acp_enabled_tools(
-    cli: &crate::cli::Cli,
-    config: &Config,
-    form_supported: bool,
-) -> Vec<String> {
+fn acp_enabled_tools(cli: &crate::cli::Cli, config: &Config, form_supported: bool) -> Vec<String> {
     cli.enabled_tools(config)
         .into_iter()
         .filter(|name| *name != "submit_plan" && (*name != "ask" || form_supported))
@@ -2693,8 +2760,8 @@ fn build_acp_session_with_budget(
     auth.set_command_working_directory(&cwd)?;
 
     let mut cli = options.launch.selection_cli()?;
-    let form_supported = permission_client
-        .is_some_and(|client| client.out_tx.shared.elicitation.supported());
+    let form_supported =
+        permission_client.is_some_and(|client| client.out_tx.shared.elicitation.supported());
     let enabled_tools = acp_enabled_tools(&cli, &options.config, form_supported);
     let enabled_tools: Vec<&str> = enabled_tools.iter().map(String::as_str).collect();
     let tools = if cli.builtin_tools_disabled(&options.config) {
@@ -2748,11 +2815,7 @@ fn build_acp_session_with_budget(
     let mut registry = acp_model_registry(options);
     registry.merge_missing_entries(vec![model_entry.clone()]);
     crate::app::update_session_for_selection(&mut session, &selection, &registry);
-    let mut available_models = crate::app::model_choices_for_workspace(
-        options.available_models.clone(),
-        &options.config,
-        &cwd,
-    );
+    let mut available_models = admitted_acp_model_choices(options, &registry, &cwd);
     if cli.api_key.is_some() {
         // The host admits the full registry when --api-key is supplied, but
         // runtime overrides belong only to the selected provider. Do not offer
@@ -2840,11 +2903,12 @@ fn build_acp_session_with_budget(
             .with_api_key_override(cli.api_key.clone())
             .with_memory_settings(options.config.memory.as_ref());
     agent_session.set_child_fallback_policy(cli.subagent_fallback_policy.clone());
-    if enabled_tools.contains(&"ask") && let Some(client) = permission_client {
-        agent_session.agent.extend_tools(vec![elicitation::tool(
-            client.out_tx.clone(),
-            &session_id,
-        )]);
+    if enabled_tools.contains(&"ask")
+        && let Some(client) = permission_client
+    {
+        agent_session
+            .agent
+            .extend_tools(vec![elicitation::tool(client.out_tx.clone(), &session_id)]);
     }
     if enabled_tools.contains(&"todo") {
         // The task list belongs to this session's authoritative branch-aware
@@ -2858,6 +2922,8 @@ fn build_acp_session_with_budget(
     // Keep the exact configured AgentSession for the lifetime of the editor
     // session. The SDK owns one durable recovery driver and its cross-turn
     // fallback state; rebuilding a handle per prompt would lose that state.
+    let plan_auto_approve = cli.plan_yolo || options.config.plan_auto_approve();
+    let plan_models = planning::ModelRoles::new(&cli, &options.config);
     let agent_session =
         AgentSessionHandle::from_session_with_listeners(agent_session, EventListeners::default())
             .with_retry(crate::failover::RetryPolicy::from_config(&options.config))
@@ -2875,6 +2941,8 @@ fn build_acp_session_with_budget(
             available_models,
             cwd,
             config: Arc::new(options.config.clone()),
+            plan_auto_approve,
+            plan_models,
             global_dir: options.global_dir(),
             mcp: None,
         },
@@ -2992,7 +3060,9 @@ fn install_acp_skills_prompt(
             supplied
         };
     let cli = options.launch.selection_cli()?;
-    let ask_available = state.agent_session.as_ref()
+    let ask_available = state
+        .agent_session
+        .as_ref()
         .is_some_and(|handle| handle.session().agent.has_tool("ask"));
     let enabled_tools = acp_enabled_tools(&cli, &options.config, ask_available);
     let enabled_tools_refs: Vec<&str> = enabled_tools.iter().map(String::as_str).collect();
@@ -3075,7 +3145,9 @@ async fn boot_acp_extensions(state: &mut AcpSessionState, options: &AcpOptions) 
     }
 
     let cli = workspace_options.launch.selection_cli()?;
-    let ask_available = state.agent_session.as_ref()
+    let ask_available = state
+        .agent_session
+        .as_ref()
         .is_some_and(|handle| handle.session().agent.has_tool("ask"));
     let enabled_tools = acp_enabled_tools(&cli, &workspace_options.config, ask_available);
     let enabled_tools_refs: Vec<&str> = enabled_tools.iter().map(String::as_str).collect();
@@ -3273,7 +3345,9 @@ fn session_setup_response(session_id: &str, state: &AcpSessionState) -> Result<O
         &handle.thinking_level().unwrap_or_default().to_string(),
     );
     planning::append_option(
-        &mut config_options, &handle.session().agent.plan_state(), planning::enabled(handle),
+        &mut config_options,
+        &handle.session().agent.plan_state(),
+        planning::enabled(handle),
     );
     let mut response = json!({
         "sessionId": session_id,
@@ -3347,7 +3421,9 @@ fn config_options_for_handle(
         &available,
     );
     planning::append_option(
-        &mut options, &handle.session().agent.plan_state(), planning::enabled(handle),
+        &mut options,
+        &handle.session().agent.plan_state(),
+        planning::enabled(handle),
     );
     Ok(options)
 }
@@ -3560,14 +3636,18 @@ impl AcpRecoveryUpdates {
             let state = handle.session().agent.plan_state();
             let mode = planning::current_mode(&state);
             let changed = {
-                let mut previous = self.last_mode.lock()
+                let mut previous = self
+                    .last_mode
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let changed = *previous != mode;
                 *previous = mode;
                 changed
             };
             if changed {
-                let _ = self.out.send(planning::mode_update(&self.session_id, state.mode()));
+                let _ = self
+                    .out
+                    .send(planning::mode_update(&self.session_id, state.mode()));
             }
         }
         match config_options_for_handle(handle, &self.available_models, &self.config, &self.cwd) {
@@ -3723,7 +3803,9 @@ async fn apply_set_model_request(
         .set_model(&provider, &model)
         .await
         .map_err(|error| error.to_string())?;
-    Ok(agent_session.model())
+    let selected = agent_session.model();
+    guard.plan_models.forget();
+    Ok(selected)
 }
 
 /// Apply a resolved `session/set_model` to a live session.
@@ -3763,8 +3845,10 @@ async fn apply_set_config_option(
         RuntimeConfigOption::ThinkingLevel(level) => agent_session
             .set_thinking_level(level)
             .await
-            .map_err(|e| e.to_string()),
+            .map_err(|e| e.to_string())?,
     }
+    guard.plan_models.forget();
+    Ok(())
 }
 
 /// Keep native reference/media content separate from the user's control prose.
@@ -3833,12 +3917,22 @@ async fn run_prompt(
                     guard.available_models.clone(),
                     Arc::clone(&guard.config),
                     guard.cwd.clone(),
+                    guard.plan_auto_approve,
+                    std::mem::take(&mut guard.plan_models),
                 )
             })
             .ok_or_else(|| Error::session("Agent session is unavailable while a prompt is active")),
         Err(error) => Err(Error::from(error)),
     };
-    let (mut agent_session, mcp_state, available_models, config, cwd) = match taken {
+    let (
+        mut agent_session,
+        mcp_state,
+        available_models,
+        config,
+        cwd,
+        plan_auto_approve,
+        mut plan_models,
+    ) = match taken {
         Ok(taken) => taken,
         Err(error) => return report_prompt_error(&out_tx, &session_id, &error).await,
     };
@@ -3883,16 +3977,35 @@ async fn run_prompt(
     let prepared = if context_command.is_some() {
         None
     } else {
-        mcp::before_prompt(
-            mcp_state.as_ref(),
-            agent_session.session_mut(),
-            mcp_command,
+        let selection = mcp::cancellable(
             &abort_signal,
             &cx,
-            &out_tx,
-            &session_id,
+            plan_models.synchronize(
+                &mut agent_session,
+                &recovery_updates.config,
+                &recovery_updates.cwd,
+                &cx,
+                false,
+            ),
         )
         .await
+        .unwrap_or(Err(Error::Aborted));
+        recovery_updates.finish(&agent_session);
+        match selection {
+            Ok(()) => {
+                mcp::before_prompt(
+                    mcp_state.as_ref(),
+                    agent_session.session_mut(),
+                    mcp_command,
+                    &abort_signal,
+                    &cx,
+                    &out_tx,
+                    &session_id,
+                )
+                .await
+            }
+            Err(error) => Some(report_prompt_error(&out_tx, &session_id, &error).await),
+        }
     };
     let stop_reason = if let Some(reason) = prepared {
         reason
@@ -3925,9 +4038,18 @@ async fn run_prompt(
         }
         if outcome.succeeded && outcome.stop_reason == ACP_STOP_REASON_END_TURN {
             match planning::finish_command(
-                &mut agent_session, abort_signal, &cx, &out_tx, &session_id,
-                &recovery_updates, on_event,
-            ).await {
+                &mut agent_session,
+                abort_signal,
+                &cx,
+                &out_tx,
+                &session_id,
+                &recovery_updates,
+                plan_auto_approve,
+                &mut plan_models,
+                on_event,
+            )
+            .await
+            {
                 Some(result) => finish_prompt_result(&out_tx, &session_id, result).await,
                 None => outcome.stop_reason,
             }
@@ -3958,9 +4080,18 @@ async fn run_prompt(
             guidance.remove(&mut agent_session);
         }
         let result = planning::finish_turn(
-            &mut agent_session, initial, abort_signal, &cx, &out_tx, &session_id,
-            &recovery_updates, on_event,
-        ).await;
+            &mut agent_session,
+            initial,
+            abort_signal,
+            &cx,
+            &out_tx,
+            &session_id,
+            &recovery_updates,
+            plan_auto_approve,
+            &mut plan_models,
+            on_event,
+        )
+        .await;
         finish_prompt_result(&out_tx, &session_id, result).await
     };
 
@@ -3985,7 +4116,10 @@ async fn run_prompt(
     // to the editor session. Cleanup must not use a cancelled request context.
     let cleanup_cx = AgentCx::for_request();
     match session_state.lock(&cleanup_cx).await {
-        Ok(mut guard) => guard.agent_session = Some(agent_session),
+        Ok(mut guard) => {
+            guard.agent_session = Some(agent_session);
+            guard.plan_models = plan_models;
+        }
         Err(_) => out_tx
             .shared
             .fail("ACP could not restore its session owner after the prompt"),
@@ -4004,7 +4138,9 @@ async fn finish_prompt_result(
         Ok(message) if message.stop_reason == crate::model::StopReason::Error => {
             let error = Error::provider(
                 message.provider,
-                message.error_message.unwrap_or_else(|| "Request failed".to_string()),
+                message
+                    .error_message
+                    .unwrap_or_else(|| "Request failed".to_string()),
             );
             report_prompt_error(out, session_id, &error).await
         }
@@ -4012,14 +4148,18 @@ async fn finish_prompt_result(
             if let Some(marker) = crate::agent::time_cap_marker(&message) {
                 let _ = history::send_line(
                     out,
-                    json_rpc_notification("session/update", json!({
-                        "sessionId": session_id,
-                        "update": {
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": { "type": "text", "text": marker },
-                        },
-                    })),
-                ).await;
+                    json_rpc_notification(
+                        "session/update",
+                        json!({
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": marker },
+                            },
+                        }),
+                    ),
+                )
+                .await;
             }
             map_stop_reason(message.stop_reason)
         }
@@ -4028,9 +4168,10 @@ async fn finish_prompt_result(
 }
 
 /// ACP has no error stop reason. Emit one notice after the complete session
-/// outcome, including its save: stream terminals are deliberately not rendered
-/// by `build_acp_event_handler`, so `Error`/`MessageEnd`/`AgentEnd` events cannot
-/// duplicate this notice. MCP operator responses use their own completed path.
+/// outcome, including its save: `build_acp_event_handler` projects terminal
+/// content without rendering private error fields or completion metadata, so
+/// terminal events cannot duplicate this notice. MCP operator responses use
+/// their own completed path.
 async fn report_prompt_error(out_tx: &AcpOutput, session_id: &str, error: &Error) -> &'static str {
     if matches!(error, Error::Aborted) {
         return ACP_STOP_REASON_CANCELLED;
@@ -4145,7 +4286,12 @@ fn build_acp_event_handler(
     out_tx: AcpOutput,
     session_id: String,
 ) -> impl Fn(AgentEvent) + Send + Sync + 'static {
+    let assistant_content = StdMutex::new(content::AssistantUpdates::default());
     move |event: AgentEvent| {
+        let assistant_updates = assistant_content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .project(&event);
         let accepted_update = match &event {
             AgentEvent::ToolExecutionEnd {
                 tool_name,
@@ -4162,27 +4308,8 @@ fn build_acp_event_handler(
             _ => None,
         };
         let update = match &event {
-            AgentEvent::MessageUpdate {
-                assistant_message_event,
-                ..
-            } => match assistant_message_event {
-                AssistantMessageEvent::TextDelta { delta, .. } => Some(json!({
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": { "type": "text", "text": delta },
-                })),
-                AssistantMessageEvent::ThinkingDelta { delta, .. } => Some(json!({
-                    "sessionUpdate": "agent_thought_chunk",
-                    "content": { "type": "text", "text": delta },
-                })),
-                // Everything else (TextEnd, ToolCallEnd, etc.) is intentionally
-                // skipped: TextEnd carries text already delivered via TextDelta and
-                // would double the message; the tool_call announcement is sent
-                // from ToolExecutionStart so status transitions line up
-                // (pending -> in_progress -> completed); ToolCallEnd is
-                // model-stream metadata that would duplicate the announcement.
-                _ => None,
-            },
-
+            // Assistant content is projected from authoritative snapshots above.
+            // Tool announcements still belong to execution, not model metadata.
             AgentEvent::ToolExecutionStart {
                 tool_call_id,
                 tool_name,
@@ -4244,7 +4371,11 @@ fn build_acp_event_handler(
         // or task plan.
         // A ToolExecutionUpdate may contain the same metadata, but cannot yet
         // commit assistant prose or task state, or end the ongoing agent turn.
-        for update in update.into_iter().chain(accepted_update) {
+        for update in assistant_updates
+            .into_iter()
+            .chain(update)
+            .chain(accepted_update)
+        {
             let _ = out_tx.send(json_rpc_notification(
                 "session/update",
                 json!({
@@ -5016,6 +5147,8 @@ mod tests {
             available_models: Vec::new(),
             cwd: root.to_path_buf(),
             config: Arc::new(Config::default()),
+            plan_auto_approve: false,
+            plan_models: planning::ModelRoles::default(),
             global_dir: root.to_path_buf(),
             mcp: None,
         }));
@@ -5272,9 +5405,15 @@ mod tests {
             );
             let catalog = commands::available(handle, true);
             for name in ["compact", "shake", "handoff"] {
-                let matches: Vec<_> = catalog.iter().filter(|command| command["name"] == name).collect();
+                let matches: Vec<_> = catalog
+                    .iter()
+                    .filter(|command| command["name"] == name)
+                    .collect();
                 assert_eq!(matches.len(), 1);
-                assert!(matches[0]["description"].as_str().unwrap().len() > 20, "native command metadata wins over the extension");
+                assert!(
+                    matches[0]["description"].as_str().unwrap().len() > 20,
+                    "native command metadata wins over the extension"
+                );
             }
             assert_eq!(
                 catalog
@@ -6416,38 +6555,126 @@ mod tests {
     fn acp_plan_guidance_is_temporary_across_success_error_and_cancellation() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         runtime.block_on(async {
-            for outcome in [PromptTestOutcome::Complete, PromptTestOutcome::OpenError, PromptTestOutcome::Aborted] {
+            for outcome in [
+                PromptTestOutcome::Complete,
+                PromptTestOutcome::OpenError,
+                PromptTestOutcome::Aborted,
+            ] {
                 let root = tempfile::tempdir().unwrap();
                 let (state, provider, _) = prompt_test_state(root.path(), outcome, false).await;
                 let cx = AgentCx::for_current_or_request();
                 {
                     let mut state = state.lock(&cx).await.unwrap();
                     let handle = state.agent_session.as_mut().unwrap();
-                    handle.session_mut().agent.set_system_prompt(Some("Original editor prompt".into()));
+                    handle
+                        .session_mut()
+                        .agent
+                        .set_system_prompt(Some("Original editor prompt".into()));
                     let change = handle.enter_plan_mode(&cx).await.unwrap();
                     assert_eq!(change.persistence, crate::plan::PlanPersistence::Saved);
                     let guide = planning::PromptGuidance::install(handle).unwrap();
-                    let changed = format!("{}\nExtension-owned addition", handle.session().agent.system_prompt().unwrap());
+                    let changed = format!(
+                        "{}\nExtension-owned addition",
+                        handle.session().agent.system_prompt().unwrap()
+                    );
                     handle.session_mut().agent.set_system_prompt(Some(changed));
                     guide.remove(handle);
-                    assert_eq!(handle.session().agent.system_prompt(), Some("Original editor prompt\nExtension-owned addition"));
+                    assert_eq!(
+                        handle.session().agent.system_prompt(),
+                        Some("Original editor prompt\nExtension-owned addition")
+                    );
                 }
                 let (_, signal) = AbortHandle::new();
                 let (reason, _) = drive_test_prompt(Arc::clone(&state), signal).await;
-                assert_eq!(reason, if matches!(outcome, PromptTestOutcome::Aborted) {
-                    ACP_STOP_REASON_CANCELLED
-                } else {
-                    ACP_STOP_REASON_END_TURN
-                });
+                assert_eq!(
+                    reason,
+                    if matches!(outcome, PromptTestOutcome::Aborted) {
+                        ACP_STOP_REASON_CANCELLED
+                    } else {
+                        ACP_STOP_REASON_END_TURN
+                    }
+                );
                 assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
                 let mut state = state.lock(&cx).await.unwrap();
                 let handle = state.agent_session.as_mut().unwrap();
-                assert_eq!(handle.session().agent.system_prompt(), Some("Original editor prompt\nExtension-owned addition"));
+                assert_eq!(
+                    handle.session().agent.system_prompt(),
+                    Some("Original editor prompt\nExtension-owned addition")
+                );
                 let change = handle.exit_plan_mode(&cx).await.unwrap();
                 assert_eq!(change.mode, crate::plan::PlanMode::Off);
                 assert!(planning::PromptGuidance::install(handle).is_none());
-                assert_eq!(handle.session().agent.system_prompt(), Some("Original editor prompt\nExtension-owned addition"));
+                assert_eq!(
+                    handle.session().agent.system_prompt(),
+                    Some("Original editor prompt\nExtension-owned addition")
+                );
             }
+        });
+    }
+
+    #[test]
+    fn acp_plan_launch_flags_survive_cli_projection() {
+        use clap::Parser as _;
+
+        let cli = crate::cli::Cli::try_parse_from([
+            "pi",
+            "--acp",
+            "--plan-mode",
+            "--plan-yolo",
+            "--plan",
+            "openai/gpt-5.5:high",
+        ])
+        .expect("planning launch CLI");
+        let round_trip = AcpLaunchOptions::from_cli(&cli)
+            .selection_cli()
+            .expect("planning launch projection");
+        assert!(round_trip.plan_mode);
+        assert!(round_trip.plan_yolo);
+        assert_eq!(round_trip.plan, cli.plan);
+        let defaults = AcpLaunchOptions::default().selection_cli().unwrap();
+        assert!(!defaults.plan_mode);
+        assert!(!defaults.plan_yolo);
+    }
+
+    #[test]
+    fn acp_plan_launch_save_failure_fences_the_retained_owner() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let (state, provider, stored) =
+                prompt_test_state(root.path(), PromptTestOutcome::Complete, false).await;
+            let original = stored.try_lock().unwrap().path.clone();
+            stored.try_lock().unwrap().path = Some(root.path().to_path_buf());
+            let mut options = selection_options(Config::default(), Vec::new(), runtime.handle());
+            options.launch.plan_mode = true;
+            options.launch.plan_yolo = true;
+            let cx = AgentCx::for_current_or_request();
+            {
+                let mut guard = OwnedMutexGuard::lock(Arc::clone(&state), &cx)
+                    .await
+                    .unwrap();
+                let error = planning::initialize_launch(&mut guard, &options, &cx)
+                    .await
+                    .expect_err("an undurable launch must not be admitted");
+                assert!(error.is_session_persistence());
+                let handle = guard.agent_session.as_ref().unwrap();
+                assert_eq!(
+                    handle.session().agent.plan_state().mode(),
+                    crate::plan::PlanMode::Planning
+                );
+                assert!(
+                    handle
+                        .session()
+                        .ensure_provider_reentry_allowed()
+                        .unwrap_err()
+                        .is_session_persistence()
+                );
+            }
+            stored.try_lock().unwrap().path = original;
+            let (_, signal) = AbortHandle::new();
+            let (reason, _) = drive_test_prompt(state, signal).await;
+            assert_eq!(reason, ACP_STOP_REASON_ERROR);
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
         });
     }
 
@@ -6462,38 +6689,68 @@ mod tests {
             stored.try_lock().unwrap().path = Some(root.path().to_path_buf());
             let session_id = "planning-save-failure";
             let sessions = Arc::new(Mutex::new(HashMap::from([(
-                session_id.to_string(), Arc::clone(&state),
+                session_id.to_string(),
+                Arc::clone(&state),
             )])));
             let (sender, receiver) = std::sync::mpsc::sync_channel(16);
             let output = AcpOutput::new(sender);
             let cx = AgentCx::for_current_or_request();
             planning::dispatch(
                 &json!({"sessionId": session_id, "modeId": "plan"}),
-                json!(81), false, true, &sessions, &cx, &output, &runtime.handle(),
-            ).await;
-            let response = timeout(wall_now(), Duration::from_secs(10), Box::pin(async {
-                loop {
-                    if let Ok(line) = receiver.try_recv() {
-                        let frame: Value = serde_json::from_str(&line).unwrap();
-                        if frame.get("id") == Some(&json!(81)) {
-                            break frame;
+                json!(81),
+                false,
+                true,
+                &sessions,
+                &cx,
+                &output,
+                &runtime.handle(),
+            )
+            .await;
+            let response = timeout(
+                wall_now(),
+                Duration::from_secs(10),
+                Box::pin(async {
+                    loop {
+                        if let Ok(line) = receiver.try_recv() {
+                            let frame: Value = serde_json::from_str(&line).unwrap();
+                            if frame.get("id") == Some(&json!(81)) {
+                                break frame;
+                            }
                         }
+                        sleep(wall_now(), Duration::from_millis(1)).await;
                     }
-                    sleep(wall_now(), Duration::from_millis(1)).await;
-                }
-            })).await.expect("mode selection response");
+                }),
+            )
+            .await
+            .expect("mode selection response");
             assert_eq!(response["error"]["code"], INTERNAL_ERROR);
             assert_eq!(response["error"]["data"]["applied"], true);
             assert_eq!(response["error"]["data"]["currentModeId"], "plan");
             assert_eq!(response["error"]["data"]["planPersistence"], "unconfirmed");
-            assert!(!response.to_string().contains(&root.path().display().to_string()));
+            assert!(
+                !response
+                    .to_string()
+                    .contains(&root.path().display().to_string())
+            );
             {
                 let guard = state.try_lock().unwrap();
                 let handle = guard.agent_session.as_ref().unwrap();
-                assert_eq!(handle.session().agent.plan_state().mode(), crate::plan::PlanMode::Planning);
-                assert!(handle.session().ensure_provider_reentry_allowed().unwrap_err().is_session_persistence());
+                assert_eq!(
+                    handle.session().agent.plan_state().mode(),
+                    crate::plan::PlanMode::Planning
+                );
+                assert!(
+                    handle
+                        .session()
+                        .ensure_provider_reentry_allowed()
+                        .unwrap_err()
+                        .is_session_persistence()
+                );
             }
-            assert!(!output.session_is_busy(session_id), "failure retires the mode reservation");
+            assert!(
+                !output.session_is_busy(session_id),
+                "failure retires the mode reservation"
+            );
             stored.try_lock().unwrap().path = original;
             let (_, signal) = AbortHandle::new();
             let (reason, updates) = drive_test_prompt(state, signal).await;
@@ -7890,6 +8147,75 @@ mod tests {
     }
 
     #[test]
+    fn acp_automatic_selection_skips_retired_and_empty_extension_catalogs() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        for active in [false, true] {
+            for preferred in [None, Some("open-router")] {
+                let mut options = selection_options(
+                    Config {
+                        default_provider: preferred.map(str::to_string),
+                        ..Config::default()
+                    },
+                    vec![
+                        ready_selection_model("openrouter", "shared"),
+                        ready_selection_model("anthropic", "unadmitted"),
+                    ],
+                    runtime.handle(),
+                );
+                let stale = ready_selection_model("open-router", "shared");
+                options
+                    .model_registry
+                    .merge_extension_entries(vec![stale.clone()])
+                    .expect("register extension model");
+                options.available_models =
+                    vec![stale.clone(), ready_selection_model("openrouter", "shared")];
+                let bindings = if active {
+                    vec![crate::models::ExtensionProviderBinding {
+                        provider: "open-router".to_string(),
+                        oauth_config: None,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                options
+                    .model_registry
+                    .merge_extension_registry(&bindings, Vec::new())
+                    .expect("replace extension snapshot");
+
+                let selected = select_new_acp_model(&options).expect("later admitted model");
+                assert_eq!(selected.model_entry.model.provider, "openrouter");
+                assert_eq!(selected.model_entry.model.id, "shared");
+                if preferred.is_some() {
+                    let warning = selected
+                        .fallback_message
+                        .expect("provider fallback warning");
+                    assert!(warning.contains("default_provider 'open-router'"));
+                    assert!(warning.contains("openrouter/shared"));
+                    assert!(warning.contains("--provider/--model"));
+                } else {
+                    assert!(selected.fallback_message.is_none());
+                }
+                let registry = acp_model_registry(&options);
+                let choices = admitted_acp_model_choices(
+                    &options,
+                    &registry,
+                    std::path::Path::new("/tmp/acp-selection"),
+                );
+                assert_eq!(choices.len(), 1, "stale models must not enter the picker");
+                assert_eq!(choices[0].model.provider, "openrouter");
+
+                options.available_models = vec![stale];
+                assert!(
+                    select_new_acp_model(&options)
+                        .expect_err("stale admission cannot expose an unadmitted registry model")
+                        .to_string()
+                        .contains("No models available")
+                );
+            }
+        }
+    }
+
+    #[test]
     fn acp_empty_admitted_catalog_still_allows_configured_models_and_roles() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         let mut options = selection_options(
@@ -8130,6 +8456,97 @@ mod tests {
             assert_eq!(session.effective_model_for_current_path(), previous);
             assert!(cli.provider.is_none());
             assert!(cli.model.is_none());
+        }
+    }
+
+    #[test]
+    fn acp_saved_extension_model_requires_a_live_registered_destination() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        for provider in ["openai", "open-router"] {
+            for active in [false, true] {
+                let mut options = selection_options(
+                    Config::default(),
+                    vec![ready_selection_model("openrouter", "shared")],
+                    runtime.handle(),
+                );
+                let extension = ready_selection_model(provider, "shared");
+                options
+                    .model_registry
+                    .merge_extension_entries(vec![extension.clone()])
+                    .expect("register extension model");
+                options.available_models.insert(0, extension.clone());
+                let mut session = Session::in_memory();
+                session.append_model_change(provider.to_string(), "shared".to_string());
+                let mut cli = options.launch.selection_cli().expect("launch CLI");
+                let selected = resolve_acp_selection(
+                    &session,
+                    std::path::Path::new("/tmp/acp-selection"),
+                    &options,
+                    &mut cli,
+                )
+                .expect("live extension destination");
+                assert_eq!(selected.model_entry.model.provider, provider);
+                assert_eq!(
+                    selected.model_entry.model.base_url,
+                    extension.model.base_url
+                );
+
+                let bindings = if active {
+                    vec![crate::models::ExtensionProviderBinding {
+                        provider: provider.to_string(),
+                        oauth_config: None,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                options
+                    .model_registry
+                    .merge_extension_registry(&bindings, Vec::new())
+                    .expect("replace extension snapshot");
+                let previous = session.effective_model_for_current_path();
+                let mut cli = options.launch.selection_cli().expect("launch CLI");
+                let error = resolve_acp_selection(
+                    &session,
+                    std::path::Path::new("/tmp/acp-selection"),
+                    &options,
+                    &mut cli,
+                )
+                .expect_err("saved extension cannot revert to a native route")
+                .to_string();
+                assert!(error.contains("Saved session model is not registered"));
+                assert!(error.contains(&format!("{provider}/shared")));
+                assert_eq!(session.effective_model_for_current_path(), previous);
+                assert!(cli.provider.is_none());
+                assert!(cli.model.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn acp_saved_native_aliases_and_unlisted_models_remain_supported() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        let options = selection_options(
+            Config::default(),
+            vec![ready_selection_model("openrouter", "shared")],
+            runtime.handle(),
+        );
+        for (provider, model, expected_provider) in [
+            ("open-router", "shared", "openrouter"),
+            ("openai", "unlisted-native-model", "openai"),
+        ] {
+            let mut session = Session::in_memory();
+            session.append_model_change(provider.to_string(), model.to_string());
+            let mut cli = options.launch.selection_cli().expect("launch CLI");
+            let selected = resolve_acp_selection(
+                &session,
+                std::path::Path::new("/tmp/acp-selection"),
+                &options,
+                &mut cli,
+            )
+            .expect("saved native destination");
+            assert_eq!(selected.model_entry.model.provider, expected_provider);
+            assert_eq!(selected.model_entry.model.id, model);
+            assert!(selected.fallback_message.is_none());
         }
     }
 
@@ -8599,6 +9016,8 @@ mod tests {
             available_models: registry.get_available(),
             cwd: PathBuf::from("."),
             config: Arc::new(Config::default()),
+            plan_auto_approve: false,
+            plan_models: planning::ModelRoles::default(),
             global_dir: PathBuf::from("."),
             mcp: None,
         }));

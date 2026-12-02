@@ -557,11 +557,10 @@ fn assert_discovery_state(result: &Value, current: &str, expected: &[&str]) {
     expected.sort_unstable();
     assert_eq!(ids, expected);
     assert!(ids.contains(&current), "active model must be selectable");
-    assert_eq!(result["modes"]["currentModeId"], "code");
-    assert_eq!(result["modes"]["availableModes"][1]["id"], "plan");
-    let mode = config.iter().find(|option| option["id"] == "mode").unwrap();
-    assert_eq!(mode["category"], "mode");
-    assert_eq!(mode["currentValue"], "code");
+    // Discovery fixtures disable built-in tools (`no_tools = true`), so both
+    // legacy session modes and the `mode` config option stay hidden.
+    assert!(result.get("modes").is_none());
+    assert!(config.iter().all(|option| option["id"] != "mode"));
 }
 
 fn assert_discovery_update(transcript: &[Value], id: u64, session: &str, current: &str) {
@@ -952,9 +951,14 @@ fn dispatcher_discovers_selects_and_restores_provider_qualified_byo_models() {
             assert_discovery_state(&resumed["result"], &byo, &choices);
             assert_eq!(
                 transcript.len(),
-                before + 1,
-                "resume does not replay history"
+                before + 2,
+                "resume publishes available commands, not replayed history"
             );
+            assert_eq!(
+                transcript[before]["params"]["update"]["sessionUpdate"],
+                "available_commands_update"
+            );
+            assert_eq!(transcript[before + 1]["id"], 3);
             let switched = discovery_request(
                 &input,
                 &outgoing,
@@ -1028,9 +1032,14 @@ fn dispatcher_discovers_selects_and_restores_provider_qualified_byo_models() {
             assert_eq!(resumed["result"]["configOptions"][1]["currentValue"], "off");
             assert_eq!(
                 transcript.len(),
-                2,
-                "fresh-process resume must not replay stored messages"
+                3,
+                "fresh-process resume publishes available commands without replaying stored messages"
             );
+            assert_eq!(
+                transcript[1]["params"]["update"]["sessionUpdate"],
+                "available_commands_update"
+            );
+            assert_eq!(transcript[2]["id"], 2);
             input
                 .try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string())
                 .unwrap();
@@ -3441,7 +3450,6 @@ fn acp_boots_workspace_extensions_honoring_trust_and_persists_across_restart() {
     provider.finish(2);
 }
 
-
 async fn next_planning_frame(output: &std::sync::mpsc::Receiver<String>) -> Value {
     loop {
         match output.try_recv() {
@@ -3461,50 +3469,803 @@ fn answer_planning_permission(
     frame: &Value,
     option: &str,
 ) {
-    input.try_send(json!({
-        "jsonrpc": "2.0", "id": frame["id"],
-        "result": {"outcome": {"outcome": "selected", "optionId": option}},
-    }).to_string()).unwrap();
+    input
+        .try_send(
+            json!({
+                "jsonrpc": "2.0", "id": frame["id"],
+                "result": {"outcome": {"outcome": "selected", "optionId": option}},
+            })
+            .to_string(),
+        )
+        .unwrap();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dispatcher_plan_launch_applies_to_cold_sessions_and_preserves_live_mode_choices() {
+    for method in ["session/load", "session/resume"] {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let sessions_root = root.path().join("sessions");
+        let mut provider = ProviderFixture::new(vec![200]);
+        let runtime = runtime();
+        let mut base = options(root.path(), &provider.url, runtime.handle(), 0);
+        base.session_dir = Some(sessions_root.clone());
+        base.launch.no_mcp = true;
+        base.launch.no_context_files = true;
+        base.launch.plan_mode = true;
+        base.launch.plan_yolo = true;
+
+        let (session_id, source_path) = runtime.block_on(bounded_launch_controls(async {
+            let (input, incoming) = asupersync::channel::mpsc::channel(16);
+            let (output, outgoing) = std::sync::mpsc::sync_channel(128);
+            let editor = async {
+                let mut transcript = Vec::new();
+                discovery_request(
+                    &input,
+                    &outgoing,
+                    &mut transcript,
+                    1,
+                    "initialize",
+                    json!({"protocolVersion": 1}),
+                )
+                .await;
+                let created = discovery_request(
+                    &input,
+                    &outgoing,
+                    &mut transcript,
+                    2,
+                    "session/new",
+                    json!({"cwd": cwd}),
+                )
+                .await;
+                assert!(created.get("error").is_none(), "{created}");
+                assert_eq!(created["result"]["modes"]["currentModeId"], "plan");
+                assert_eq!(
+                    created["result"]["configOptions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|option| option["id"] == "mode")
+                        .unwrap()["currentValue"],
+                    "plan",
+                );
+                let session_id = created["result"]["sessionId"].as_str().unwrap().to_string();
+                let selected = discovery_request(
+                    &input,
+                    &outgoing,
+                    &mut transcript,
+                    3,
+                    "session/set_mode",
+                    json!({
+                        "sessionId": session_id, "modeId": "code",
+                    }),
+                )
+                .await;
+                assert!(selected.get("error").is_none(), "{selected}");
+                let attached = discovery_request(
+                    &input,
+                    &outgoing,
+                    &mut transcript,
+                    4,
+                    method,
+                    json!({
+                        "sessionId": session_id, "cwd": cwd,
+                    }),
+                )
+                .await;
+                assert!(attached.get("error").is_none(), "{attached}");
+                assert_eq!(
+                    attached["result"]["modes"]["currentModeId"], "code",
+                    "live reattachment preserves the editor's newer selection"
+                );
+                let forked = discovery_request(
+                    &input,
+                    &outgoing,
+                    &mut transcript,
+                    5,
+                    "session/fork",
+                    json!({
+                        "sessionId": session_id, "cwd": cwd,
+                    }),
+                )
+                .await;
+                assert!(forked.get("error").is_none(), "{forked}");
+                assert_eq!(
+                    forked["result"]["modes"]["currentModeId"], "plan",
+                    "a newly constructed fork honors launch intent"
+                );
+                let fork_id = forked["result"]["sessionId"].as_str().unwrap();
+                let index = crate::session_index::SessionIndex::for_sessions_root(&sessions_root);
+                index.reindex_all().unwrap();
+                let rows = index.list_sessions(None).unwrap();
+                let source_path = rows
+                    .iter()
+                    .find(|row| row.id == session_id)
+                    .unwrap()
+                    .path
+                    .clone();
+                let fork_path = rows
+                    .iter()
+                    .find(|row| row.id == fork_id)
+                    .unwrap()
+                    .path
+                    .clone();
+                assert_eq!(
+                    crate::plan::replayed_plan_mode(&Session::open(&source_path).await.unwrap()),
+                    crate::plan::PlanMode::Off
+                );
+                assert_eq!(
+                    crate::plan::replayed_plan_mode(&Session::open(&fork_path).await.unwrap()),
+                    crate::plan::PlanMode::Planning
+                );
+                input
+                    .try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string())
+                    .unwrap();
+                (session_id, source_path)
+            };
+            let (served, result) = futures::join!(
+                Box::pin(run(base.clone(), incoming, AcpOutput::new(output))),
+                editor
+            );
+            served.unwrap();
+            result
+        }));
+
+        for disabled_tools in [true, false] {
+            runtime.block_on(bounded_launch_controls(async {
+                let mut options = base.clone();
+                options.launch.no_tools = disabled_tools;
+                let (input, incoming) = asupersync::channel::mpsc::channel(16);
+                let (output, outgoing) = std::sync::mpsc::sync_channel(128);
+                let editor = async {
+                    let mut transcript = Vec::new();
+                    discovery_request(
+                        &input,
+                        &outgoing,
+                        &mut transcript,
+                        1,
+                        "initialize",
+                        json!({"protocolVersion": 1}),
+                    )
+                    .await;
+                    if disabled_tools {
+                        let rejected = discovery_request(
+                            &input,
+                            &outgoing,
+                            &mut transcript,
+                            2,
+                            "session/new",
+                            json!({"cwd": cwd}),
+                        )
+                        .await;
+                        assert_eq!(rejected["error"]["code"], INVALID_PARAMS);
+                        assert!(
+                            rejected["error"]["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("built-in tools are disabled")
+                        );
+                        assert!(rejected.get("result").is_none());
+                    }
+                    let reopened = discovery_request(
+                        &input,
+                        &outgoing,
+                        &mut transcript,
+                        3,
+                        method,
+                        json!({
+                            "sessionId": session_id, "cwd": cwd,
+                        }),
+                    )
+                    .await;
+                    if disabled_tools {
+                        assert_eq!(reopened["error"]["code"], INVALID_PARAMS);
+                        assert!(
+                            reopened["error"]["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("built-in tools are disabled")
+                        );
+                        assert!(reopened.get("result").is_none());
+                        assert_eq!(
+                            crate::plan::replayed_plan_mode(
+                                &Session::open(&source_path).await.unwrap()
+                            ),
+                            crate::plan::PlanMode::Off
+                        );
+                    } else {
+                        assert!(reopened.get("error").is_none(), "{reopened}");
+                        assert_eq!(reopened["result"]["modes"]["currentModeId"], "plan");
+                        assert_eq!(
+                            crate::plan::replayed_plan_mode(
+                                &Session::open(&source_path).await.unwrap()
+                            ),
+                            crate::plan::PlanMode::Planning,
+                            "launch auto-approval never grants approval during load"
+                        );
+                    }
+                    assert!(
+                        provider.requests.lock().unwrap().is_empty(),
+                        "initialization and history admission never start implementation"
+                    );
+                    input
+                        .try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string())
+                        .unwrap();
+                };
+                let (served, ()) = futures::join!(
+                    Box::pin(run(options, incoming, AcpOutput::new(output))),
+                    editor
+                );
+                served.unwrap();
+            }));
+        }
+        provider.finish(0);
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dispatcher_plan_model_roles_preserve_explicit_editor_choices() {
+    for choice in [
+        "same_model",
+        "same_effort",
+        "other_model",
+        "missing_model",
+        "invalid_effort",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let mut provider = ProviderFixture::new(vec![200]);
+        let runtime = runtime();
+        runtime.block_on(bounded_launch_controls(async {
+            let mut options = options(root.path(), &provider.url, runtime.handle(), 0);
+            options.launch.no_context_files = true;
+            options.launch.no_mcp = true;
+            options.launch.plan = Some(format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}:high"));
+            options.config.model_roles = Some(crate::config::ModelRoleSettings {
+                plan: Some(format!("{PRIMARY_PROVIDER}/{PRIMARY_MODEL}:low")),
+                ..crate::config::ModelRoleSettings::default()
+            });
+            let (input, incoming) = asupersync::channel::mpsc::channel(16);
+            let (output, outgoing) = std::sync::mpsc::sync_channel(128);
+            let editor = async {
+                let mut transcript = Vec::new();
+                discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
+                let created = discovery_request(&input, &outgoing, &mut transcript, 2, "session/new", json!({"cwd": cwd})).await;
+                let id = created["result"]["sessionId"].as_str().unwrap();
+                let planned = discovery_request(&input, &outgoing, &mut transcript, 3, "session/set_config_option", json!({
+                    "sessionId": id, "configId": "mode", "value": "plan",
+                })).await;
+                assert!(planned.get("error").is_none(), "{planned}");
+                let config = planned["result"]["configOptions"].as_array().unwrap();
+                assert_eq!(config.iter().find(|option| option["id"] == "model").unwrap()["currentValue"], format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}"), "the explicit planner overrides settings");
+                assert_eq!(config.iter().find(|option| option["id"] == "thought_level").unwrap()["currentValue"], "off");
+                let selected = match choice {
+                    "same_model" => discovery_request(&input, &outgoing, &mut transcript, 4, "session/set_model", json!({
+                        "sessionId": id, "modelId": format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}"),
+                    })).await,
+                    "other_model" => discovery_request(&input, &outgoing, &mut transcript, 4, "session/set_model", json!({
+                        "sessionId": id, "modelId": format!("{PRIMARY_PROVIDER}/{PRIMARY_MODEL}"),
+                    })).await,
+                    "same_effort" => discovery_request(&input, &outgoing, &mut transcript, 4, "session/set_config_option", json!({
+                        "sessionId": id, "configId": "thought_level", "value": "off",
+                    })).await,
+                    "missing_model" => discovery_request(&input, &outgoing, &mut transcript, 4, "session/set_model", json!({
+                        "sessionId": id, "modelId": "missing-acp-model/missing-model",
+                    })).await,
+                    "invalid_effort" => discovery_request(&input, &outgoing, &mut transcript, 4, "session/set_config_option", json!({
+                        "sessionId": id, "configId": "thought_level", "value": "invalid-effort",
+                    })).await,
+                    _ => unreachable!(),
+                };
+                let failed = matches!(choice, "missing_model" | "invalid_effort");
+                assert_eq!(selected.get("error").is_some(), failed, "{choice}: {selected}");
+                let exited = discovery_request(&input, &outgoing, &mut transcript, 5, "session/set_config_option", json!({
+                    "sessionId": id, "configId": "mode", "value": "code",
+                })).await;
+                assert!(exited.get("error").is_none(), "{exited}");
+                let config = exited["result"]["configOptions"].as_array().unwrap();
+                let (expected_provider, expected_model) = if failed || choice == "other_model" {
+                    (PRIMARY_PROVIDER, PRIMARY_MODEL)
+                } else {
+                    (FALLBACK_PROVIDER, FALLBACK_MODEL)
+                };
+                assert_eq!(config.iter().find(|option| option["id"] == "model").unwrap()["currentValue"], format!("{expected_provider}/{expected_model}"), "{choice}");
+                assert_eq!(config.iter().find(|option| option["id"] == "thought_level").unwrap()["currentValue"], if failed { "high" } else { "off" }, "only an owned execution selection restores its original effort");
+                input.try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string()).unwrap();
+            };
+            let (served, ()) = futures::join!(Box::pin(run(options, incoming, AcpOutput::new(output))), editor);
+            served.unwrap();
+        }));
+        provider.finish(0);
+    }
+}
+
+#[test]
+fn plan_model_ownership_follows_sdk_branches_and_keeps_append_controls() {
+    for deferred in [false, true] {
+        for navigation in ["append", "tree", "retry"] {
+            let root = tempfile::tempdir().unwrap();
+            let mut provider = ProviderFixture::new(vec![200]);
+            let runtime = runtime();
+            runtime.block_on(bounded_launch_controls(async {
+                let mut options = options(root.path(), &provider.url, runtime.handle(), 0);
+                options.launch.no_context_files = true;
+                options.launch.plan_mode = true;
+                options.launch.plan = Some(format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}"));
+                if deferred {
+                    options.config.disabled_providers = Some(vec![FALLBACK_PROVIDER.to_string()]);
+                }
+                let (_, mut state) = handle_session_new(&json!({"cwd": root.path()}), &options, None).unwrap();
+                let cx = AgentCx::for_current_or_request();
+                planning::initialize_launch(&mut state, &options, &cx).await.unwrap();
+                assert_eq!(planning::initialize_models(&mut state, &cx).await.is_err(), deferred);
+                let handle = state.agent_session.as_mut().unwrap();
+                let origin = handle.session().session_action_admission_gate().capture_origin();
+                let store = handle.session_store();
+                let target = {
+                    let mut session = store.lock(&cx).await.unwrap();
+                    let target = session.leaf_id().unwrap().to_string();
+                    session.append_message(crate::session::SessionMessage::User {
+                        content: UserContent::Text("Revise the selected branch".to_string()),
+                        timestamp: Some(0),
+                    });
+                    target
+                };
+                match navigation {
+                    "tree" => handle.switch_to_entry(&target).await.unwrap(),
+                    "retry" => {
+                        let input = handle.prepare_retry_content().await.unwrap();
+                        assert!(matches!(input, UserContent::Text(text) if text == "Revise the selected branch"));
+                    }
+                    "append" => {}
+                    _ => unreachable!(),
+                }
+                assert!(handle.session().session_action_admission_gate().origin_source().accepts(&origin), "plan ownership never retires unrelated Session action origins");
+                let mut allowed = options.config.clone();
+                allowed.disabled_providers = None;
+                state.plan_models.synchronize(handle, &allowed, root.path(), &cx, false).await.unwrap();
+                assert_eq!(handle.model().1, if deferred && navigation != "append" { PRIMARY_MODEL } else { FALLBACK_MODEL }, "deferred selection survives only the original context");
+                let exited = handle.exit_plan_mode(&cx).await.unwrap();
+                assert_eq!(exited.mode, crate::plan::PlanMode::Off);
+                assert!(!matches!(
+                    exited.persistence,
+                    crate::plan::PlanPersistence::Unconfirmed { .. }
+                ));
+                state.plan_models.synchronize(handle, &allowed, root.path(), &cx, false).await.unwrap();
+                assert_eq!(handle.model().1, if !deferred && navigation != "append" { FALLBACK_MODEL } else { PRIMARY_MODEL }, "only an owned planning selection restores the execution model");
+            }));
+            provider.finish(0);
+        }
+    }
+}
+
+#[test]
+fn unconfigured_plan_role_does_not_apply_the_default_role_to_an_explicit_model() {
+    let root = tempfile::tempdir().unwrap();
+    let mut provider = ProviderFixture::new(vec![200]);
+    let runtime = runtime();
+    runtime.block_on(bounded_launch_controls(async {
+        let mut options = options(root.path(), &provider.url, runtime.handle(), 0);
+        options.launch.no_context_files = true;
+        options.launch.plan_mode = true;
+        options.launch.provider = Some(PRIMARY_PROVIDER.to_string());
+        options.launch.model = Some(PRIMARY_MODEL.to_string());
+        options.config.model_roles = Some(crate::config::ModelRoleSettings {
+            default: Some(format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}")),
+            ..crate::config::ModelRoleSettings::default()
+        });
+        let (_, mut state) =
+            handle_session_new(&json!({"cwd": root.path()}), &options, None).unwrap();
+        let cx = AgentCx::for_current_or_request();
+        planning::initialize_launch(&mut state, &options, &cx)
+            .await
+            .unwrap();
+        planning::initialize_models(&mut state, &cx).await.unwrap();
+        let handle = state.agent_session.as_ref().unwrap();
+        assert_eq!(
+            handle.model(),
+            (PRIMARY_PROVIDER.to_string(), PRIMARY_MODEL.to_string())
+        );
+        assert_eq!(
+            handle.thinking_level(),
+            Some(crate::model::ThinkingLevel::High)
+        );
+        assert_eq!(
+            handle.session().agent.plan_state().mode(),
+            crate::plan::PlanMode::Planning
+        );
+    }));
+    provider.finish(0);
+}
+
+#[test]
+fn prompt_cancellation_retires_a_blocked_plan_model_restore_without_losing_its_owner() {
+    let root = tempfile::tempdir().unwrap();
+    let mut provider = ProviderFixture::new(vec![200]);
+    let runtime = runtime();
+    runtime.block_on(bounded_launch_controls(async {
+        let mut options = options(root.path(), &provider.url, runtime.handle(), 0);
+        options.launch.no_context_files = true;
+        options.launch.plan_mode = true;
+        options.launch.plan = Some(format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}"));
+        let (id, state) = new_state(root.path(), &options);
+        let cx = AgentCx::for_current_or_request();
+        let admission = {
+            let mut guard = OwnedMutexGuard::lock(Arc::clone(&state), &cx)
+                .await
+                .unwrap();
+            planning::initialize_launch(&mut guard, &options, &cx)
+                .await
+                .unwrap();
+            planning::initialize_models(&mut guard, &cx).await.unwrap();
+            let handle = guard.agent_session.as_mut().unwrap();
+            let exited = handle.exit_plan_mode(&cx).await.unwrap();
+            assert_eq!(exited.mode, crate::plan::PlanMode::Off);
+            assert!(!matches!(
+                exited.persistence,
+                crate::plan::PlanPersistence::Unconfirmed { .. }
+            ));
+            handle.session().provider_admission_gate()
+        };
+        let held = admission.acquire(&cx).await.unwrap();
+        let (sender, _receiver) = std::sync::mpsc::sync_channel(128);
+        let output = AcpOutput::new(sender);
+        let (abort, signal) = AbortHandle::new();
+        let mut reservation = output.begin_prompt(id.clone(), abort).unwrap();
+        reservation.started = true;
+        let cancel = async {
+            loop {
+                if state.lock(&cx).await.unwrap().agent_session.is_none() {
+                    break;
+                }
+                sleep(wall_now(), Duration::from_millis(1)).await;
+            }
+            output.abort_prompt(&id);
+        };
+        let work = run_prompt(
+            Arc::clone(&state),
+            AcpPrompt::text("Continue implementation"),
+            None,
+            signal,
+            output.clone(),
+            id.clone(),
+            cx.clone(),
+        );
+        let (stopped, ()) = futures::join!(
+            timeout(wall_now(), Duration::from_secs(2), Box::pin(work)),
+            cancel
+        );
+        assert_eq!(
+            stopped.expect("cancel must not wait for model admission"),
+            ACP_STOP_REASON_CANCELLED
+        );
+        assert!(
+            state.lock(&cx).await.unwrap().agent_session.is_some(),
+            "the cancelled prompt returns its SDK owner before admission is released"
+        );
+        assert!(provider.requests.lock().unwrap().is_empty());
+        admission.ensure_allowed().unwrap();
+        reservation.settled = true;
+        drop(reservation);
+        drop(held);
+        let mut guard = OwnedMutexGuard::lock(Arc::clone(&state), &cx)
+            .await
+            .unwrap();
+        let AcpSessionState {
+            agent_session,
+            plan_models,
+            ..
+        } = &mut *guard;
+        let handle = agent_session.as_mut().unwrap();
+        assert_eq!(handle.model().1, FALLBACK_MODEL);
+        plan_models
+            .synchronize(handle, &options.config, root.path(), &cx, false)
+            .await
+            .unwrap();
+        assert_eq!(handle.model().1, PRIMARY_MODEL);
+        assert_eq!(
+            handle.thinking_level(),
+            Some(crate::model::ThinkingLevel::High)
+        );
+    }));
+    provider.finish(0);
+}
+
+#[test]
+fn dispatcher_plan_model_errors_keep_readonly_state_until_explicit_recovery() {
+    for disabled in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let mut provider = ProviderFixture::new(vec![200]);
+        let runtime = runtime();
+        runtime.block_on(bounded_launch_controls(async {
+            let mut options = options(root.path(), &provider.url, runtime.handle(), 0);
+            options.launch.no_context_files = true;
+            options.launch.no_mcp = true;
+            options.launch.plan = Some(if disabled {
+                format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}")
+            } else {
+                "missing-planner/missing-model".to_string()
+            });
+            if disabled {
+                options.config.disabled_providers = Some(vec![FALLBACK_PROVIDER.to_string()]);
+            }
+            let (input, incoming) = asupersync::channel::mpsc::channel(16);
+            let (output, outgoing) = std::sync::mpsc::sync_channel(128);
+            let editor = async {
+                let mut transcript = Vec::new();
+                discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
+                let created = discovery_request(&input, &outgoing, &mut transcript, 2, "session/new", json!({"cwd": cwd})).await;
+                let id = created["result"]["sessionId"].as_str().unwrap();
+                let failed = discovery_request(&input, &outgoing, &mut transcript, 3, "session/set_mode", json!({
+                    "sessionId": id, "modeId": "plan",
+                })).await;
+                assert_eq!(failed["error"]["code"], INVALID_PARAMS);
+                assert_eq!(failed["error"]["data"]["applied"], true);
+                assert_eq!(failed["error"]["data"]["currentModeId"], "plan");
+                assert!(transcript.iter().any(|frame| frame["params"]["update"]["sessionUpdate"] == "current_mode_update" && frame["params"]["update"]["currentModeId"] == "plan"));
+                discovery_request(&input, &outgoing, &mut transcript, 4, "session/prompt", json!({
+                    "sessionId": id, "prompt": [{"type": "text", "text": "Inspect this task"}],
+                })).await;
+                assert!(provider.requests.lock().unwrap().is_empty(), "a failed planner must not use a placeholder or silently dispatch the execution model");
+                let selected = discovery_request(&input, &outgoing, &mut transcript, 5, "session/set_model", json!({
+                    "sessionId": id, "modelId": format!("{PRIMARY_PROVIDER}/{PRIMARY_MODEL}"),
+                })).await;
+                assert!(selected.get("error").is_none(), "{selected}");
+                let completed = discovery_request(&input, &outgoing, &mut transcript, 6, "session/prompt", json!({
+                    "sessionId": id, "prompt": [{"type": "text", "text": "Continue planning with my selected model"}],
+                })).await;
+                assert_eq!(completed["result"]["stopReason"], ACP_STOP_REASON_END_TURN);
+                input.try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string()).unwrap();
+            };
+            let (served, ()) = futures::join!(Box::pin(run(options, incoming, AcpOutput::new(output))), editor);
+            served.unwrap();
+        }));
+        let requests = provider.finish(1);
+        assert_eq!(requests[0].1["model"], PRIMARY_MODEL);
+        assert!(
+            requests[0].1["messages"]
+                .to_string()
+                .contains("ACP session mode: Plan.")
+        );
+    }
+}
+
+#[test]
+fn dispatcher_planner_fallback_restores_owned_execution_effort() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    let mut provider = ProviderFixture::new(vec![503, 200, 200]);
+    let runtime = runtime();
+    runtime.block_on(bounded_launch_controls(async {
+        let mut options = options(root.path(), &provider.url, runtime.handle(), 0);
+        options.launch.no_context_files = true;
+        options.launch.no_mcp = true;
+        options.config.model_roles = Some(crate::config::ModelRoleSettings {
+            plan: Some(format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}")),
+            ..crate::config::ModelRoleSettings::default()
+        });
+        options.config.retry.as_mut().unwrap().fallback_chains = Some(HashMap::from([(
+            "default".to_string(),
+            vec![format!("{PRIMARY_PROVIDER}/{PRIMARY_MODEL}")],
+        )]));
+        let (input, incoming) = asupersync::channel::mpsc::channel(16);
+        let (output, outgoing) = std::sync::mpsc::sync_channel(128);
+        let editor = async {
+            let mut transcript = Vec::new();
+            discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
+            let created = discovery_request(&input, &outgoing, &mut transcript, 2, "session/new", json!({"cwd": cwd})).await;
+            let id = created["result"]["sessionId"].as_str().unwrap();
+            let selected = discovery_request(&input, &outgoing, &mut transcript, 3, "session/set_mode", json!({"sessionId": id, "modeId": "plan"})).await;
+            assert!(selected.get("error").is_none(), "{selected}");
+            let planned = discovery_request(&input, &outgoing, &mut transcript, 4, "session/prompt", json!({
+                "sessionId": id, "prompt": [{"type": "text", "text": "Investigate before proposing changes"}],
+            })).await;
+            assert_eq!(planned["result"]["stopReason"], ACP_STOP_REASON_END_TURN);
+            assert_eq!(provider.requests.lock().unwrap().len(), 2);
+            let exited = discovery_request(&input, &outgoing, &mut transcript, 5, "session/set_config_option", json!({
+                "sessionId": id, "configId": "mode", "value": "code",
+            })).await;
+            assert!(exited.get("error").is_none(), "{exited}");
+            let config = exited["result"]["configOptions"].as_array().unwrap();
+            assert_eq!(config.iter().find(|option| option["id"] == "model").unwrap()["currentValue"], format!("{PRIMARY_PROVIDER}/{PRIMARY_MODEL}"));
+            assert_eq!(config.iter().find(|option| option["id"] == "thought_level").unwrap()["currentValue"], "high", "the fallback remains owned by the planner until execution restoration");
+            let completed = discovery_request(&input, &outgoing, &mut transcript, 6, "session/prompt", json!({
+                "sessionId": id, "prompt": [{"type": "text", "text": "Continue with the execution model"}],
+            })).await;
+            assert_eq!(completed["result"]["stopReason"], ACP_STOP_REASON_END_TURN);
+            input.try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string()).unwrap();
+        };
+        let (served, ()) = futures::join!(Box::pin(run(options, incoming, AcpOutput::new(output))), editor);
+        served.unwrap();
+    }));
+    let requests = provider.finish(3);
+    assert_eq!(requests[0].1["model"], FALLBACK_MODEL);
+    assert_eq!(requests[1].1["model"], PRIMARY_MODEL);
+    assert_eq!(requests[2].1["model"], PRIMARY_MODEL);
+}
+
+#[test]
+fn dispatcher_cold_plan_restore_does_not_invent_an_execution_model() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    let mut provider = ProviderFixture::new(vec![200]);
+    let runtime = runtime();
+    let mut base = options(root.path(), &provider.url, runtime.handle(), 0);
+    base.session_dir = Some(root.path().join("sessions"));
+    base.launch.no_context_files = true;
+    base.launch.no_mcp = true;
+    base.launch.plan_mode = true;
+    base.launch.plan = Some(format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}"));
+    let id = runtime.block_on(bounded_launch_controls(async {
+        let (input, incoming) = asupersync::channel::mpsc::channel(8);
+        let (output, outgoing) = std::sync::mpsc::sync_channel(128);
+        let editor = async {
+            let mut transcript = Vec::new();
+            discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                1,
+                "initialize",
+                json!({"protocolVersion": 1}),
+            )
+            .await;
+            let created = discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                2,
+                "session/new",
+                json!({"cwd": cwd}),
+            )
+            .await;
+            assert_eq!(
+                created["result"]["models"]["currentModelId"],
+                format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}")
+            );
+            let id = created["result"]["sessionId"].as_str().unwrap().to_string();
+            input
+                .try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string())
+                .unwrap();
+            id
+        };
+        let (served, id) = futures::join!(
+            Box::pin(run(base.clone(), incoming, AcpOutput::new(output))),
+            editor
+        );
+        served.unwrap();
+        id
+    }));
+    runtime.block_on(bounded_launch_controls(async {
+        let (input, incoming) = asupersync::channel::mpsc::channel(8);
+        let (output, outgoing) = std::sync::mpsc::sync_channel(128);
+        let editor = async {
+            let mut transcript = Vec::new();
+            discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                1,
+                "initialize",
+                json!({"protocolVersion": 1}),
+            )
+            .await;
+            let resumed = discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                2,
+                "session/resume",
+                json!({"sessionId": id, "cwd": cwd}),
+            )
+            .await;
+            assert!(resumed.get("error").is_none(), "{resumed}");
+            assert_eq!(resumed["result"]["modes"]["currentModeId"], "plan");
+            let exited = discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                3,
+                "session/set_config_option",
+                json!({
+                    "sessionId": id, "configId": "mode", "value": "code",
+                }),
+            )
+            .await;
+            assert!(exited.get("error").is_none(), "{exited}");
+            let config = exited["result"]["configOptions"].as_array().unwrap();
+            assert_eq!(
+                config
+                    .iter()
+                    .find(|option| option["id"] == "model")
+                    .unwrap()["currentValue"],
+                format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}"),
+                "a restart does not recreate the departed owner's execution selection"
+            );
+            assert_eq!(
+                config
+                    .iter()
+                    .find(|option| option["id"] == "thought_level")
+                    .unwrap()["currentValue"],
+                "off"
+            );
+            input
+                .try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string())
+                .unwrap();
+        };
+        let (served, ()) = futures::join!(
+            Box::pin(run(base, incoming, AcpOutput::new(output))),
+            editor
+        );
+        served.unwrap();
+    }));
+    provider.finish(0);
 }
 
 #[test]
 #[allow(clippy::too_many_lines)]
 fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_message() {
-    for extension_command in [false, true] {
-    let root = tempfile::tempdir().unwrap();
-    let cwd = root.path().canonicalize().unwrap();
-    let sessions_root = root.path().join("sessions");
-    let global_dir = root.path().join("global");
-    if extension_command {
-        std::fs::create_dir_all(&global_dir).unwrap();
-        let extensions = root.path().join(".pi/extensions");
-        std::fs::create_dir_all(&extensions).unwrap();
-        std::fs::write(extensions.join("plan_command.mjs"), r#"
+    for (extension_command, launch_plan, auto_approve) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+        (true, true, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let sessions_root = root.path().join("sessions");
+        let global_dir = root.path().join("global");
+        if extension_command {
+            std::fs::create_dir_all(&global_dir).unwrap();
+            let extensions = root.path().join(".pi/extensions");
+            std::fs::create_dir_all(&extensions).unwrap();
+            std::fs::write(
+                extensions.join("plan_command.mjs"),
+                r#"
             export default function(pi) {
                 pi.registerCommand("build-plan", { handler: async () => {
                     pi.sendUserMessage("PLAN-REVIEW-USER-INPUT");
                 }});
             }
-        "#).unwrap();
-    }
-    let plan = "Create approved.txt with reviewed content, then read it to verify the implementation.";
-    let mut provider = ProviderFixture::with_replies(
-        vec![200; 5],
-        vec![
-            Some(("write", json!({"path": "blocked.txt", "content": "must not run"}))),
-            Some(("submit_plan", json!({"plan": plan, "files": ["approved.txt"]}))),
-            None,
-            Some(("write", json!({"path": "approved.txt", "content": "reviewed content"}))),
-            None,
-        ],
-    );
-    let runtime = runtime();
-    let (session_id, source_path, fork_path) = runtime.block_on(bounded_launch_controls(async {
+        "#,
+            )
+            .unwrap();
+        }
+        let plan =
+            "Create approved.txt with reviewed content, then read it to verify the implementation.";
+        let mut provider = ProviderFixture::with_replies(
+            vec![200; 5],
+            vec![
+                Some((
+                    "write",
+                    json!({"path": "blocked.txt", "content": "must not run"}),
+                )),
+                Some((
+                    "submit_plan",
+                    json!({"plan": plan, "files": ["approved.txt"]}),
+                )),
+                None,
+                Some((
+                    "write",
+                    json!({"path": "approved.txt", "content": "reviewed content"}),
+                )),
+                None,
+            ],
+        );
+        let runtime = runtime();
+        let (session_id, source_path, fork_path) = runtime.block_on(bounded_launch_controls(async {
         let mut options = options(root.path(), &provider.url, runtime.handle(), 0);
         options.session_dir = Some(sessions_root.clone());
         options.launch.tools = Some("read,write".into());
         options.launch.no_mcp = true;
         options.launch.no_context_files = true;
+        options.launch.plan_mode = launch_plan;
+        options.launch.plan_yolo = auto_approve;
+        options.launch.plan = Some(format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}:high"));
         if extension_command {
             options.settings_source = Some(AcpSettingsSource {
                 global_dir: global_dir.clone(),
@@ -3520,7 +4281,12 @@ fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_me
             discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
             let created = discovery_request(&input, &outgoing, &mut transcript, 2, "session/new", json!({"cwd": cwd})).await;
             let session_id = created["result"]["sessionId"].as_str().unwrap().to_string();
-            assert_eq!(created["result"]["modes"]["currentModeId"], "code");
+            assert_eq!(created["result"]["modes"]["currentModeId"], if launch_plan { "plan" } else { "code" });
+            assert_eq!(created["result"]["models"]["currentModelId"], if launch_plan {
+                format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}")
+            } else {
+                format!("{PRIMARY_PROVIDER}/{PRIMARY_MODEL}")
+            });
             let selected = discovery_request(&input, &outgoing, &mut transcript, 3, "session/set_config_option", json!({
                 "sessionId": session_id, "configId": "mode", "value": "plan",
             })).await;
@@ -3530,6 +4296,9 @@ fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_me
                     .find(|option| option["id"] == "mode").unwrap()["currentValue"],
                 "plan",
             );
+            let selection = selected["result"]["configOptions"].as_array().unwrap();
+            assert_eq!(selection.iter().find(|option| option["id"] == "model").unwrap()["currentValue"], format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}"));
+            assert_eq!(selection.iter().find(|option| option["id"] == "thought_level").unwrap()["currentValue"], "off", "planner effort is clamped to the selected model");
             assert!(transcript.iter().any(|frame|
                 frame["params"]["update"]["sessionUpdate"] == "current_mode_update"
                     && frame["params"]["update"]["currentModeId"] == "plan"
@@ -3561,7 +4330,7 @@ fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_me
                         }
                         Some("edit") => {
                             write_permissions += 1;
-                            assert_eq!(review_permissions, 1, "implementation permission follows plan approval");
+                            assert_eq!(review_permissions, usize::from(!auto_approve), "implementation still requires its own permission after plan approval");
                             assert_eq!(frame["params"]["toolCall"]["rawInput"]["path"], "approved.txt");
                             assert!(!cwd.join("approved.txt").exists(), "plan approval is not tool approval");
                         }
@@ -3577,7 +4346,7 @@ fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_me
                 }
                 transcript.push(frame);
             }
-            assert_eq!((submission_permissions, review_permissions, write_permissions), (1, 1, 1));
+            assert_eq!((submission_permissions, review_permissions, write_permissions), (1, usize::from(!auto_approve), 1));
             assert!(!cwd.join("blocked.txt").exists(), "planning writes must fail before permission is requested");
             assert_eq!(std::fs::read_to_string(cwd.join("approved.txt")).unwrap(), "reviewed content");
             assert!(transcript.iter().any(|frame|
@@ -3597,6 +4366,8 @@ fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_me
             let fork_path = rows.iter().find(|row| row.id == fork_id).unwrap().path.clone();
             let saved = Session::open(&source_path).await.unwrap();
             assert_eq!(crate::plan::replayed_plan_mode(&saved), crate::plan::PlanMode::Approved);
+            assert_eq!(saved.effective_model_for_current_path(), Some((PRIMARY_PROVIDER.to_string(), PRIMARY_MODEL.to_string())));
+            assert_eq!(saved.effective_thinking_level_for_current_path().as_deref(), Some("high"));
             assert_eq!(saved.to_messages_for_current_path().iter().filter(|message| matches!(message, Message::User(_))).count(), 1);
             let saved_fork = Session::open(&fork_path).await.unwrap();
             assert_eq!(crate::plan::replayed_plan_mode(&saved_fork), crate::plan::PlanMode::PendingApproval);
@@ -3607,35 +4378,96 @@ fn dispatcher_plan_review_gates_writes_and_continues_without_a_synthetic_user_me
         served.unwrap();
         result
     }));
-    let requests = provider.finish(5);
-    assert!(requests[0].1["messages"].to_string().contains("ACP session mode: Plan."));
-    assert!(requests[3].1["messages"].to_string().contains("Approved Plan (execute this)"));
-    assert!(requests[3].1["messages"].to_string().contains(plan));
-    assert!(!requests[3].1["messages"].to_string().contains("ACP session mode: Plan."), "approved implementation must not inherit transient planning instructions");
-    assert!(requests[0].1["tools"].as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "submit_plan"));
+        let requests = provider.finish(5);
+        for (_, request) in &requests[..3] {
+            assert_eq!(
+                request["model"], FALLBACK_MODEL,
+                "planning uses the configured planner"
+            );
+        }
+        for (_, request) in &requests[3..] {
+            assert_eq!(
+                request["model"], PRIMARY_MODEL,
+                "approval restores the owned execution model before continuation"
+            );
+        }
+        assert!(
+            requests[0].1["messages"]
+                .to_string()
+                .contains("ACP session mode: Plan.")
+        );
+        assert!(
+            requests[3].1["messages"]
+                .to_string()
+                .contains("Approved Plan (execute this)")
+        );
+        assert!(requests[3].1["messages"].to_string().contains(plan));
+        assert!(
+            !requests[3].1["messages"]
+                .to_string()
+                .contains("ACP session mode: Plan."),
+            "approved implementation must not inherit transient planning instructions"
+        );
+        assert!(
+            requests[0].1["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "submit_plan")
+        );
 
-    runtime.block_on(bounded_launch_controls(async {
-        let mut options = options(root.path(), &provider.url, runtime.handle(), 0);
-        options.session_dir = Some(sessions_root.clone());
-        options.launch.no_mcp = true;
-        options.launch.no_context_files = true;
-        let (input, incoming) = asupersync::channel::mpsc::channel(8);
-        let (output, outgoing) = std::sync::mpsc::sync_channel(128);
-        let editor = async {
-            let mut transcript = Vec::new();
-            discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
-            let resumed = discovery_request(&input, &outgoing, &mut transcript, 2, "session/resume", json!({
-                "sessionId": session_id, "cwd": cwd,
-            })).await;
-            assert!(resumed.get("error").is_none(), "{resumed}");
-            assert_eq!(resumed["result"]["modes"]["currentModeId"], "plan");
-            assert_eq!(crate::plan::replayed_plan_mode(&Session::open(&source_path).await.unwrap()), crate::plan::PlanMode::PendingApproval);
-            assert_eq!(crate::plan::replayed_plan_mode(&Session::open(&fork_path).await.unwrap()), crate::plan::PlanMode::PendingApproval);
-            input.try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string()).unwrap();
-        };
-        let (served, ()) = futures::join!(Box::pin(run(options, incoming, AcpOutput::new(output))), editor);
-        served.unwrap();
-    }));
+        runtime.block_on(bounded_launch_controls(async {
+            let mut options = options(root.path(), &provider.url, runtime.handle(), 0);
+            options.session_dir = Some(sessions_root.clone());
+            options.launch.no_mcp = true;
+            options.launch.no_context_files = true;
+            options.launch.plan_mode = launch_plan;
+            options.launch.plan_yolo = auto_approve;
+            options.launch.plan = Some(format!("{FALLBACK_PROVIDER}/{FALLBACK_MODEL}:high"));
+            let (input, incoming) = asupersync::channel::mpsc::channel(8);
+            let (output, outgoing) = std::sync::mpsc::sync_channel(128);
+            let editor = async {
+                let mut transcript = Vec::new();
+                discovery_request(
+                    &input,
+                    &outgoing,
+                    &mut transcript,
+                    1,
+                    "initialize",
+                    json!({"protocolVersion": 1}),
+                )
+                .await;
+                let resumed = discovery_request(
+                    &input,
+                    &outgoing,
+                    &mut transcript,
+                    2,
+                    "session/resume",
+                    json!({
+                        "sessionId": session_id, "cwd": cwd,
+                    }),
+                )
+                .await;
+                assert!(resumed.get("error").is_none(), "{resumed}");
+                assert_eq!(resumed["result"]["modes"]["currentModeId"], "plan");
+                assert_eq!(
+                    crate::plan::replayed_plan_mode(&Session::open(&source_path).await.unwrap()),
+                    crate::plan::PlanMode::PendingApproval
+                );
+                assert_eq!(
+                    crate::plan::replayed_plan_mode(&Session::open(&fork_path).await.unwrap()),
+                    crate::plan::PlanMode::PendingApproval
+                );
+                input
+                    .try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string())
+                    .unwrap();
+            };
+            let (served, ()) = futures::join!(
+                Box::pin(run(options, incoming, AcpOutput::new(output))),
+                editor
+            );
+            served.unwrap();
+        }));
     }
 }
 
@@ -3647,9 +4479,15 @@ fn dispatcher_plan_rejection_unknown_option_and_cancel_never_start_implementatio
         let mut provider = ProviderFixture::with_replies(
             vec![200; 3],
             vec![
-                Some(("submit_plan", json!({"plan": "Create should-not-exist.txt and verify its exact content."}))),
+                Some((
+                    "submit_plan",
+                    json!({"plan": "Create should-not-exist.txt and verify its exact content."}),
+                )),
                 None,
-                Some(("write", json!({"path": "should-not-exist.txt", "content": "forbidden"}))),
+                Some((
+                    "write",
+                    json!({"path": "should-not-exist.txt", "content": "forbidden"}),
+                )),
             ],
         );
         let runtime = runtime();
@@ -3734,7 +4572,10 @@ fn dispatcher_mode_change_cancels_pending_tool_permission_before_acknowledging()
     let cwd = root.path().canonicalize().unwrap();
     let mut provider = ProviderFixture::with_replies(
         vec![200],
-        vec![Some(("write", json!({"path": "cancelled-write.txt", "content": "must not run"})))],
+        vec![Some((
+            "write",
+            json!({"path": "cancelled-write.txt", "content": "must not run"}),
+        ))],
     );
     let runtime = runtime();
     runtime.block_on(bounded_launch_controls(async {
@@ -3814,22 +4655,68 @@ fn dispatcher_disabled_tools_hide_and_reject_both_mode_selection_surfaces() {
         let (output, outgoing) = std::sync::mpsc::sync_channel(128);
         let editor = async {
             let mut transcript = Vec::new();
-            discovery_request(&input, &outgoing, &mut transcript, 1, "initialize", json!({"protocolVersion": 1})).await;
-            let created = discovery_request(&input, &outgoing, &mut transcript, 2, "session/new", json!({"cwd": cwd})).await;
+            discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                1,
+                "initialize",
+                json!({"protocolVersion": 1}),
+            )
+            .await;
+            let created = discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                2,
+                "session/new",
+                json!({"cwd": cwd}),
+            )
+            .await;
             let session_id = created["result"]["sessionId"].as_str().unwrap().to_string();
             assert!(created["result"].get("modes").is_none());
-            assert!(!created["result"]["configOptions"].as_array().unwrap().iter().any(|option| option["id"] == "mode"));
-            let plan = discovery_request(&input, &outgoing, &mut transcript, 3, "session/set_mode", json!({
-                "sessionId": session_id, "modeId": "plan",
-            })).await;
+            assert!(
+                !created["result"]["configOptions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|option| option["id"] == "mode")
+            );
+            let plan = discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                3,
+                "session/set_mode",
+                json!({
+                    "sessionId": session_id, "modeId": "plan",
+                }),
+            )
+            .await;
             assert_eq!(plan["error"]["code"], INVALID_PARAMS);
-            let code = discovery_request(&input, &outgoing, &mut transcript, 4, "session/set_config_option", json!({
-                "sessionId": session_id, "configId": "mode", "value": "code",
-            })).await;
-            assert_eq!(code["error"]["code"], INVALID_PARAMS, "even an idempotent hidden mode is unsupported");
-            input.try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string()).unwrap();
+            let code = discovery_request(
+                &input,
+                &outgoing,
+                &mut transcript,
+                4,
+                "session/set_config_option",
+                json!({
+                    "sessionId": session_id, "configId": "mode", "value": "code",
+                }),
+            )
+            .await;
+            assert_eq!(
+                code["error"]["code"], INVALID_PARAMS,
+                "even an idempotent hidden mode is unsupported"
+            );
+            input
+                .try_send(json!({"jsonrpc": "2.0", "method": "exit"}).to_string())
+                .unwrap();
         };
-        let (served, ()) = futures::join!(Box::pin(run(options, incoming, AcpOutput::new(output))), editor);
+        let (served, ()) = futures::join!(
+            Box::pin(run(options, incoming, AcpOutput::new(output))),
+            editor
+        );
         served.unwrap();
     }));
     provider.finish(0);
@@ -3903,10 +4790,18 @@ fn native_ask_mount_requires_both_form_capability_and_host_tool_policy() {
             };
             let (_, state) = handle_session_new(
                 &json!({"cwd": root.path().canonicalize().unwrap()}),
-                &options, Some(&client),
-            ).unwrap();
+                &options,
+                Some(&client),
+            )
+            .unwrap();
             assert_eq!(
-                state.agent_session.as_ref().unwrap().session().agent.has_tool("ask"),
+                state
+                    .agent_session
+                    .as_ref()
+                    .unwrap()
+                    .session()
+                    .agent
+                    .has_tool("ask"),
                 expected,
                 "capability={capability}, tools={tools}, no_tools={no_tools}",
             );
@@ -3922,7 +4817,10 @@ fn dispatcher_forms_clarify_readonly_plans_and_forks_with_exact_native_answers()
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().canonicalize().unwrap();
         let ask = if through_xdev {
-            ("xdev", json!({"action": "run", "name": "ask", "args": editor_question_batch()}))
+            (
+                "xdev",
+                json!({"action": "run", "name": "ask", "args": editor_question_batch()}),
+            )
         } else {
             ("ask", editor_question_batch())
         };
@@ -3930,7 +4828,10 @@ fn dispatcher_forms_clarify_readonly_plans_and_forks_with_exact_native_answers()
             vec![200; 5],
             vec![
                 Some(ask.clone()),
-                Some(("write", json!({"path": "blocked.txt", "content": "not approved"}))),
+                Some((
+                    "write",
+                    json!({"path": "blocked.txt", "content": "not approved"}),
+                )),
                 None,
                 Some(ask),
                 None,
@@ -4058,15 +4959,26 @@ fn dispatcher_forms_clarify_readonly_plans_and_forks_with_exact_native_answers()
         let requests = provider.finish(5);
         let advertised = requests[0].1["tools"].as_array().unwrap();
         assert_eq!(
-            advertised.iter().any(|tool| tool["function"]["name"] == "ask"),
+            advertised
+                .iter()
+                .any(|tool| tool["function"]["name"] == "ask"),
             !through_xdev,
         );
         if through_xdev {
-            assert!(advertised.iter().any(|tool| tool["function"]["name"] == "xdev"));
+            assert!(
+                advertised
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "xdev")
+            );
         }
-        let tool_result = requests[1].1["messages"].as_array().unwrap().iter()
+        let tool_result = requests[1].1["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
             .find(|message| message["role"] == "tool" && message["tool_call_id"] == "acp-tool-0")
-            .unwrap()["content"].as_str().unwrap();
+            .unwrap()["content"]
+            .as_str()
+            .unwrap();
         assert!(tool_result.contains("Full redesign"));
         assert!(tool_result.contains("Unit tests, Integration tests"));
         assert!(tool_result.contains("Other: Preserve the public API"));
@@ -4076,7 +4988,13 @@ fn dispatcher_forms_clarify_readonly_plans_and_forks_with_exact_native_answers()
 #[test]
 #[allow(clippy::too_many_lines)]
 fn dispatcher_declined_invalid_denied_and_cancelled_forms_never_invent_answers() {
-    for outcome in ["decline", "cancel", "invalid", "permission-denied", "session-cancel"] {
+    for outcome in [
+        "decline",
+        "cancel",
+        "invalid",
+        "permission-denied",
+        "session-cancel",
+    ] {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().canonicalize().unwrap();
         let mut provider = ProviderFixture::with_replies(
@@ -4181,16 +5099,23 @@ async fn context_history(root: &Path, cwd: &Path) -> Session {
 
     let mut saved = Session::create_with_dir_and_store(Some(root.into()), SessionStoreKind::Jsonl);
     saved.header.cwd = cwd.display().to_string();
-    saved.set_model_header(Some(PRIMARY_PROVIDER.into()), Some(PRIMARY_MODEL.into()), Some("off".into()));
+    saved.set_model_header(
+        Some(PRIMARY_PROVIDER.into()),
+        Some(PRIMARY_MODEL.into()),
+        Some("off".into()),
+    );
     for index in 0..4 {
         saved.append_message(SessionMessage::User {
-            content: UserContent::Text(format!("Original question {index} with important decisions ").repeat(30)),
+            content: UserContent::Text(
+                format!("Original question {index} with important decisions ").repeat(30),
+            ),
             timestamp: Some(index),
         });
         saved.append_message(SessionMessage::Assistant {
             message: AssistantMessage {
                 content: vec![ContentBlock::ToolCall(ToolCall {
-                    id: format!("historic-read-{index}"), name: "read".into(),
+                    id: format!("historic-read-{index}"),
+                    name: "read".into(),
                     arguments: json!({"path": format!("notes-{index}.txt")}),
                     thought_signature: None,
                 })],
@@ -4199,13 +5124,20 @@ async fn context_history(root: &Path, cwd: &Path) -> Session {
             },
         });
         saved.append_message(SessionMessage::ToolResult {
-            tool_call_id: format!("historic-read-{index}"), tool_name: "read".into(),
-            content: vec![ContentBlock::Text(TextContent::new(format!("bulky-historic-output-{index}\n").repeat(100)))],
-            details: None, is_error: false, timestamp: Some(index),
+            tool_call_id: format!("historic-read-{index}"),
+            tool_name: "read".into(),
+            content: vec![ContentBlock::Text(TextContent::new(
+                format!("bulky-historic-output-{index}\n").repeat(100),
+            ))],
+            details: None,
+            is_error: false,
+            timestamp: Some(index),
         });
         saved.append_message(SessionMessage::Assistant {
             message: AssistantMessage {
-                content: vec![ContentBlock::Text(TextContent::new(format!("Original answer {index}")))],
+                content: vec![ContentBlock::Text(TextContent::new(format!(
+                    "Original answer {index}"
+                )))],
                 stop_reason: StopReason::Stop,
                 ..AssistantMessage::default()
             },
@@ -4303,7 +5235,10 @@ fn dispatcher_native_context_commands_save_before_ack_and_preserve_original_turn
             let generation = requests[0].1["messages"].to_string();
             assert!(generation.contains("Keep  migration IDs"));
             assert!(!generation.contains("/compact"));
-            assert!(requests[0].1.get("tools").is_none_or(Value::is_null), "maintenance cannot execute model-requested tools");
+            assert!(
+                requests[0].1.get("tools").is_none_or(Value::is_null),
+                "maintenance cannot execute model-requested tools"
+            );
         }
         let continued = requests.last().unwrap().1["messages"].to_string();
         assert!(continued.contains("Original question 3"));
@@ -4320,7 +5255,9 @@ fn dispatcher_context_cancellation_retires_only_its_request_and_returns_unconsum
         let cwd = root.path().canonicalize().unwrap();
         let sessions_root = root.path().join("sessions");
         let mut provider = ProviderFixture::with_paused_replies(
-            vec![200], vec![None], Some(Arc::new(AtomicBool::new(false))),
+            vec![200],
+            vec![None],
+            Some(Arc::new(AtomicBool::new(false))),
         );
         let runtime = runtime();
         runtime.block_on(bounded_launch_controls(async {
@@ -4440,7 +5377,11 @@ fn dispatcher_context_commands_reject_attachments_and_handoff_exports_before_mut
         let (served, ()) = futures::join!(Box::pin(run(options, incoming, AcpOutput::new(output))), editor);
         served.unwrap();
     }));
-    assert!(provider.finish(1)[0].1["messages"].to_string().contains("/shake is quoted document content"));
+    assert!(
+        provider.finish(1)[0].1["messages"]
+            .to_string()
+            .contains("/shake is quoted document content")
+    );
 }
 
 #[test]
@@ -4455,7 +5396,12 @@ fn context_command_failed_save_never_claims_completion_or_reenters_the_provider(
         let original_path = saved.path.clone().unwrap();
         let original_bytes = std::fs::read(&original_path).unwrap();
         let mut options = options(root.path(), &provider.url, runtime.handle(), 0);
-        options.config.compaction.as_mut().unwrap().keep_recent_tokens = Some(1);
+        options
+            .config
+            .compaction
+            .as_mut()
+            .unwrap()
+            .keep_recent_tokens = Some(1);
         options.launch.no_tools = true;
         options.launch.no_mcp = true;
         options.launch.no_context_files = true;
@@ -4467,24 +5413,60 @@ fn context_command_failed_save_never_claims_completion_or_reenters_the_provider(
         let blocked = root.path().join("directory-not-session.jsonl");
         std::fs::create_dir(&blocked).unwrap();
         stored.try_lock().unwrap().path = Some(blocked);
-        let command = commands::context_from_prompt(&[json!({"type": "text", "text": "/shake"})]).unwrap();
+        let command =
+            commands::context_from_prompt(&[json!({"type": "text", "text": "/shake"})]).unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(32);
         let (_, signal) = AbortHandle::new();
         let reason = Box::pin(run_prompt(
-            Arc::clone(&state), AcpPrompt::text("/shake"), command, signal,
-            AcpOutput::new(tx), id.clone(), AgentCx::for_current_or_request(),
-        )).await;
+            Arc::clone(&state),
+            AcpPrompt::text("/shake"),
+            command,
+            signal,
+            AcpOutput::new(tx),
+            id.clone(),
+            AgentCx::for_current_or_request(),
+        ))
+        .await;
         assert_eq!(reason, ACP_STOP_REASON_ERROR);
-        let notices = rx.try_iter().map(|line| serde_json::from_str::<Value>(&line).unwrap()).collect::<Vec<_>>();
-        assert!(notices.iter().any(|frame| frame["params"]["update"]["content"]["text"].as_str().is_some_and(|text| text.contains("Session persistence failed"))));
-        assert!(!notices.iter().any(|frame| frame["params"]["update"]["content"]["text"].as_str().is_some_and(|text| text.contains("Older tool output dropped;"))));
-        assert_eq!(serde_json::to_value(&stored.try_lock().unwrap().entries).unwrap(), serde_json::to_value(&original).unwrap(), "failed installation leaves the original history live");
+        let notices = rx
+            .try_iter()
+            .map(|line| serde_json::from_str::<Value>(&line).unwrap())
+            .collect::<Vec<_>>();
+        assert!(notices.iter().any(|frame| {
+            frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Session persistence failed"))
+        }));
+        assert!(!notices.iter().any(|frame| {
+            frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Older tool output dropped;"))
+        }));
+        assert_eq!(
+            serde_json::to_value(&stored.try_lock().unwrap().entries).unwrap(),
+            serde_json::to_value(&original).unwrap(),
+            "failed installation leaves the original history live"
+        );
         assert_eq!(std::fs::read(original_path).unwrap(), original_bytes);
-        assert!(state.try_lock().unwrap().agent_session.as_ref().unwrap().session().ensure_provider_reentry_allowed().is_err());
+        assert!(
+            state
+                .try_lock()
+                .unwrap()
+                .agent_session
+                .as_ref()
+                .unwrap()
+                .session()
+                .ensure_provider_reentry_allowed()
+                .is_err()
+        );
         let (_, signal) = AbortHandle::new();
         let (later, notices) = prompt(&state, &id, text(), signal).await;
         assert_eq!(later, ACP_STOP_REASON_ERROR);
-        assert!(notices.iter().any(|frame| frame["params"]["update"]["content"]["text"].as_str().is_some_and(|text| text.contains("Session persistence failed"))));
+        assert!(notices.iter().any(|frame| {
+            frame["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Session persistence failed"))
+        }));
     }));
     provider.finish(0);
 }

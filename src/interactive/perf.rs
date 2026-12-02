@@ -9,10 +9,10 @@ use super::{
     AgentState, Cmd, ConversationMessage, EXTENSION_EVENT_TIMEOUT_MS, InteractiveAgent, PiApp,
     PiMsg, conversation_from_session,
 };
-use crate::checkpoint::RetryPlan;
+use crate::checkpoint::RetryContentPlan;
 use crate::extension_events::{SessionBeforeCompactOutcome, apply_session_before_compact_response};
 use crate::extensions::ExtensionEventName;
-use crate::model::{Message, Usage};
+use crate::model::{Message, Usage, UserContent};
 use crate::session::{CompactionEntry, Session, SessionEntry};
 
 async fn deliver_compaction_terminal_event(
@@ -179,7 +179,7 @@ enum RetryPersistenceOutcome {
 struct RetrySessionCommit {
     messages_for_ui: Vec<ConversationMessage>,
     usage: Usage,
-    plan: RetryPlan,
+    plan: RetryContentPlan,
     persistence: RetryPersistenceOutcome,
 }
 
@@ -201,11 +201,14 @@ async fn stage_and_commit_retry(
             "Session changed while retry was preparing; retry was not applied".to_string(),
         ));
     }
-    let plan = crate::checkpoint::plan_retry(&live)
+    let plan = crate::checkpoint::plan_retry_content(&live)
         .ok_or_else(|| crate::error::Error::session("No user turn to retry".to_string()))?;
+    if let UserContent::Blocks(blocks) = &plan.content {
+        crate::agent::AgentSession::validate_user_content_blocks(blocks)?;
+    }
     let mut candidate = live.clone();
     candidate.ensure_full_v2_hydration_before_save()?;
-    crate::checkpoint::apply_retry_plan(&mut candidate, &plan).map_err(|err| {
+    crate::checkpoint::apply_retry_content_plan(&mut candidate, &plan).map_err(|err| {
         crate::error::Error::session(format!("Retry plan could not be applied: {err}"))
     })?;
 
@@ -1158,7 +1161,7 @@ impl PiApp {
     /// `/retry` (bd-cv653.3.7, durable branching bd-r7icz): re-issue the last
     /// user turn as a SIBLING branch. Staging clones the Session, persists the
     /// rewound leaf, then swaps Session/Agent only after that save. The prompt
-    /// is emitted as one `RetryCommitted` event so slash-command reparse cannot
+    /// is emitted as one `RetryContentCommitted` event so slash-command reparse cannot
     /// steal the sibling parent.
     #[allow(clippy::too_many_lines)]
     pub(super) fn handle_slash_retry(&mut self) -> Option<Cmd> {
@@ -1177,7 +1180,7 @@ impl PiApp {
                 self.status_message = Some("Session busy; try again".to_string());
                 return None;
             };
-            if crate::checkpoint::plan_retry(&session_guard).is_none() {
+            if crate::checkpoint::plan_retry_content(&session_guard).is_none() {
                 self.status_message = Some("No user turn to retry".to_string());
                 return None;
             }
@@ -1262,11 +1265,11 @@ impl PiApp {
             let _ = crate::interactive::enqueue_pi_event(
                 &event_tx,
                 &cx,
-                PiMsg::RetryCommitted {
+                PiMsg::RetryContentCommitted {
                     session_id,
                     messages: commit.messages_for_ui,
                     usage: commit.usage,
-                    text: commit.plan.text,
+                    content: commit.plan.content,
                     status,
                 },
             )
@@ -1666,6 +1669,13 @@ impl MessageRenderCache {
         // with the current generation — no explicit flag needed.
     }
 
+    /// Rebuild the finalized-message prefix after an in-place message edit.
+    /// Keep individual entries: changed content misses its hash key, while
+    /// unchanged transcript messages retain their rendered output.
+    pub(super) fn invalidate_prefix(&self) {
+        self.prefix_message_count.set(0);
+    }
+
     /// Clear all cached entries and the prefix. Used on `/clear` or
     /// conversation reset.
     pub(super) fn clear(&self) {
@@ -1768,7 +1778,7 @@ impl MessageRenderCache {
     /// message count. The prefix is stale when:
     /// - The message count changed (messages added/removed)
     /// - The render-cache generation advanced (theme/resize/toggle)
-    /// - The prefix is empty and there are messages to render
+    /// - The prefix was explicitly invalidated after an in-place edit
     pub(super) const fn prefix_valid(&self, message_count: usize) -> bool {
         message_count > 0
             && self.prefix_message_count.get() == message_count
@@ -2332,7 +2342,9 @@ mod tests {
             ))
             .expect("memory-only retry");
         assert_eq!(commit.plan.abandoned_entry_id, abandoned);
-        assert_eq!(commit.plan.text, "second question");
+        assert!(
+            matches!(&commit.plan.content, UserContent::Text(text) if text == "second question")
+        );
         assert_eq!(commit.persistence, RetryPersistenceOutcome::Disabled);
         assert_eq!(
             commit.plan.expected_parent_id.as_deref(),
@@ -2456,7 +2468,9 @@ mod tests {
                     &Cx::for_testing(),
                 ))
                 .unwrap();
-            assert_eq!(commit.plan.text, "second question");
+            assert!(
+                matches!(&commit.plan.content, UserContent::Text(text) if text == "second question")
+            );
             assert_eq!(session.try_lock().unwrap().leaf_id(), Some(parent.as_str()));
             assert_eq!(agent.plan_state().mode(), crate::plan::PlanMode::Off);
             assert_eq!(agent.system_prompt(), Some("Independent instructions"));
@@ -3182,6 +3196,43 @@ mod tests {
         // Simulate theme change / resize / toggle
         cache.invalidate_all();
         assert!(!cache.prefix_valid(3));
+    }
+
+    #[test]
+    fn prefix_invalidation_preserves_unchanged_message_entries() {
+        let cache = MessageRenderCache::new();
+        let history = ConversationMessage::new(MessageRole::User, "Prior turn".to_string(), None);
+        let mut card =
+            ConversationMessage::new(MessageRole::System, "> 1) Alpha".to_string(), None);
+        let history_key = MessageRenderCache::compute_key(&history, false, true);
+        let card_key = MessageRenderCache::compute_key(&card, false, true);
+        cache.put(0, history_key.clone(), "rendered-history\n".to_string());
+        cache.put(1, card_key, "rendered-alpha".to_string());
+        cache.prefix_set("rendered-history\nrendered-alpha", 2);
+        assert!(cache.prefix_valid(2));
+
+        card.content = "> 2) Beta".to_string();
+        let updated_key = MessageRenderCache::compute_key(&card, false, true);
+        cache.invalidate_prefix();
+        assert!(!cache.prefix_valid(2));
+        assert!(
+            !cache.prefix_valid(0),
+            "an invalidated prefix is never reusable"
+        );
+
+        let mut rebuilt = String::new();
+        assert!(cache.append_cached(&mut rebuilt, 0, &history_key));
+        assert_eq!(rebuilt, "rendered-history\n");
+        assert!(!cache.append_cached(&mut rebuilt, 1, &updated_key));
+        assert_eq!(
+            rebuilt, "rendered-history\n",
+            "a miss must not append stale text"
+        );
+        cache.put(1, updated_key.clone(), "rendered-beta".to_string());
+        assert!(cache.append_cached(&mut rebuilt, 1, &updated_key));
+        cache.prefix_set(&rebuilt, 2);
+        assert!(cache.prefix_valid(2));
+        assert_eq!(cache.prefix_get(), "rendered-history\nrendered-beta");
     }
 
     #[test]

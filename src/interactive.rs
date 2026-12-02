@@ -84,6 +84,7 @@ mod perf;
 // Both terminal stacks share the SDK-backed review and model-role lifecycle.
 #[path = "interactive_ftui/plan_commands.rs"]
 pub(crate) mod plan_commands;
+pub(crate) mod program_status;
 pub(crate) mod share;
 mod state;
 mod text_utils;
@@ -112,6 +113,7 @@ use self::commands::{
 // Session→conversation snapshot; re-exported for the ftui migration stack
 // (bd-cv653.9.1) to rebuild its transcript after /resume.
 pub use self::conversation::conversation_from_session;
+use self::program_status::{ProgramStatus, TerminalStatus};
 pub(crate) use self::tree::{
     branch_candidates, fork_candidates, format_branch_candidates, format_fork_candidates,
     select_branch_candidate, select_fork_candidate,
@@ -148,6 +150,8 @@ pub(crate) fn resolve_output_path(cwd: &Path, raw: &str) -> PathBuf {
         cwd.join(path)
     }
 }
+#[cfg(feature = "ftui")]
+pub(crate) use self::ext_session::render_extension_ui_prompt;
 use self::ext_session::{InteractiveExtensionHostActions, InteractiveExtensionSession};
 pub use self::ext_session::{format_extension_ui_prompt, parse_extension_ui_response};
 pub(crate) use self::file_refs::{extract_file_references, names_an_empty_file};
@@ -2161,6 +2165,7 @@ pub async fn run_interactive(
         if let Some(factory) = btw_factory {
             app.set_btw_factory(factory);
         }
+        app.program_status.start();
         let mut program = Program::new(app)
             .with_alt_screen()
             .with_input_receiver(ui_rx);
@@ -2228,6 +2233,22 @@ pub(crate) struct ActiveAskCard {
     pub(crate) request: crate::ask::AskUiRequest,
     pub(crate) question_index: usize,
     pub(crate) answers: Vec<crate::ask::AskAnswer>,
+    /// Focused option, distinct from a reply typed into the editor.
+    pub(crate) selected: usize,
+    /// Multi-select choices kept in option order on confirmation.
+    pub(crate) checked: Vec<usize>,
+    /// Transcript entry to update on arrow moves.
+    pub(crate) message_index: usize,
+}
+
+/// The focused row for a generic extension confirmation/selection prompt.
+/// Never share focus across requests: a retired approval may not influence
+/// the next modal promoted by the FIFO input-card queue.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveExtensionNavigation {
+    pub(crate) request_id: String,
+    pub(crate) selected: usize,
+    pub(crate) message_index: usize,
 }
 
 /// Which kind of input card currently owns the editor (bd-1qol9).
@@ -2238,6 +2259,44 @@ pub(crate) struct ActiveAskCard {
 pub(crate) enum InputCardKind {
     Ask,
     Extension,
+}
+
+impl TerminalStatus {
+    pub(crate) fn for_card(
+        ask: Option<&crate::ask::AskQuestion>,
+        extension: Option<&ExtensionUiRequest>,
+    ) -> Option<Self> {
+        if let Some(question) = ask {
+            // approval_handler_via_ask gives native tool approvals this ID.
+            return Some(
+                if question
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("approval:"))
+                {
+                    Self::Permission
+                } else {
+                    Self::Question
+                },
+            );
+        }
+        extension.map(|request| {
+            if request.is_capability_prompt() || request.method == "confirm" {
+                Self::Permission
+            } else {
+                Self::Question
+            }
+        })
+    }
+
+    pub(crate) const fn after_turn(reason: StopReason, has_error: bool) -> Self {
+        match reason {
+            StopReason::Aborted => Self::Idle,
+            StopReason::Error => Self::Error,
+            _ if has_error => Self::Error,
+            _ => Self::Done,
+        }
+    }
 }
 
 /// Custom message types for async agent events.
@@ -2389,8 +2448,8 @@ pub enum PiMsg {
     },
     /// Agent error.
     AgentError(String),
-    /// Credentials changed for a provider; refresh in-memory provider auth state.
-    CredentialUpdated { provider: String },
+    /// Drain one retained credential revision; stale retry events are inert.
+    CredentialUpdated { request_id: String },
     /// Non-error system message.
     System(String),
     /// System note that does not mutate agent state (safe during streaming).
@@ -2489,6 +2548,15 @@ pub enum PiMsg {
         messages: Vec<ConversationMessage>,
         usage: Usage,
         text: String,
+        status: Option<String>,
+    },
+    /// The classic UI owns resubmission, so it receives the exact retry
+    /// payload. The FTUI driver owns its payload and sends a display projection.
+    RetryContentCommitted {
+        session_id: String,
+        messages: Vec<ConversationMessage>,
+        usage: Usage,
+        content: UserContent,
         status: Option<String>,
     },
     /// Set the editor contents (used by /tree selection of user/custom messages).
@@ -3147,12 +3215,22 @@ fn apply_editor_keybinding_overrides(keybindings: &KeyBindings, input: &mut Text
 }
 
 #[derive(Clone)]
+struct PendingCredentialSync {
+    id: String,
+    provider: String,
+    auth_path: PathBuf,
+    origin: crate::extensions::SessionActionOrigin,
+    status_prefix: String,
+}
+
+#[derive(Clone)]
 struct ManualModelSelection {
     id: String,
     owner_session_id: String,
     origin: crate::extensions::SessionActionOrigin,
     previous: ModelEntry,
     selected: ModelEntry,
+    thinking_only: Option<ThinkingLevel>,
     source: String,
     status_prefix: Option<String>,
 }
@@ -3249,6 +3327,7 @@ pub struct PiApp {
     btw_factory: Option<pi::btw::BtwClientFactory>,
     spinner: SpinnerModel,
     agent_state: AgentState,
+    program_status: ProgramStatus,
 
     // Terminal dimensions
     term_width: usize,
@@ -3308,6 +3387,14 @@ pub struct PiApp {
     model_entry_shared: Arc<StdMutex<ModelEntry>>,
     model_scope: Vec<ModelEntry>,
     available_models: Vec<ModelEntry>,
+    /// Snapshot of the route-only fallback registry synthesized by
+    /// `PiApp::new_with_agent_session` when the caller supplied no registry and
+    /// an explicitly empty `available_models` list. While the live snapshot is
+    /// still this exact `Arc`, `refresh_runtime_model_choices` keeps
+    /// `available_models` empty instead of leaking the synthetic fallback entry
+    /// into model pickers; any subsequent `/login`, `set_model_registry`, or
+    /// extension registration replaces the `Arc` and activates live discovery.
+    synthetic_empty_model_registry: Option<Arc<crate::models::ModelRegistry>>,
     model: String,
     agent: Arc<Mutex<InteractiveAgent>>,
     save_enabled: bool,
@@ -3316,6 +3403,7 @@ pub struct PiApp {
     review_request_id: Option<String>,
     plan_request: Option<PlanCommandRequest>,
     model_selection: Option<ManualModelSelection>,
+    pending_credential_sync: Option<PendingCredentialSync>,
     handoff_request_id: Option<String>,
     mcp_auth_request_id: Option<String>,
     bash_running: bool,
@@ -3332,6 +3420,7 @@ pub struct PiApp {
     extension_compacting: Arc<AtomicBool>,
     extension_ui_queue: VecDeque<ExtensionUiRequest>,
     active_extension_ui: Option<ExtensionUiRequest>,
+    active_extension_ui_navigation: Option<ActiveExtensionNavigation>,
     /// Ask-tool picker state (bd-cv653.3.8): the shared tool handle for
     /// answering, queued requests, and the in-flight card.
     ask_tool: Option<crate::ask::AskTool>,
@@ -3611,10 +3700,17 @@ impl PiApp {
         let session = Arc::clone(&agent_session.session);
         // Keep the authoritative routes, including unready models, and admit
         // entries supplied by embedders before extensions receive this catalog.
+        let seeded_empty_catalog =
+            agent_session.model_registry().is_none() && available_models.is_empty();
         let mut registry = agent_session.model_registry().cloned().unwrap_or_default();
         registry.merge_missing_entries(available_models.clone());
         registry.merge_missing_entries(vec![model_entry.clone()]);
         agent_session.set_model_registry(registry);
+        let synthetic_empty_model_registry = if seeded_empty_catalog {
+            agent_session.model_registry_snapshot().ok().flatten()
+        } else {
+            None
+        };
         let extensions = agent_session
             .extensions
             .as_ref()
@@ -3812,6 +3908,7 @@ impl PiApp {
             btw_factory: None,
             spinner,
             agent_state: AgentState::Idle,
+            program_status: ProgramStatus::default(),
             term_width,
             term_height,
             editor_padding_x,
@@ -3844,6 +3941,7 @@ impl PiApp {
             model_entry_shared: model_entry_shared.clone(),
             model_scope,
             available_models,
+            synthetic_empty_model_registry,
             model,
             agent: Arc::new(Mutex::new(agent)),
             total_usage,
@@ -3853,6 +3951,7 @@ impl PiApp {
             extension_compacting: extension_compacting.clone(),
             extension_ui_queue: VecDeque::new(),
             active_extension_ui: None,
+            active_extension_ui_navigation: None,
             ask_tool: None,
             ask_ui_queue: VecDeque::new(),
             active_ask_ui: None,
@@ -3869,6 +3968,7 @@ impl PiApp {
             review_request_id: None,
             plan_request: None,
             model_selection: None,
+            pending_credential_sync: None,
             handoff_request_id: None,
             mcp_auth_request_id: None,
             bash_running: false,
@@ -4084,8 +4184,32 @@ impl PiApp {
         };
         let was_busy = !matches!(self.agent_state, AgentState::Idle);
         let was_spinner_visible = self.spinner_visible();
+        if msg.is::<KeyMsg>() {
+            self.program_status.resting = TerminalStatus::Idle;
+        }
         let result = self.update_inner(msg);
         self.apply_parked_fork_draft();
+        let foreground = if self.capability_prompt.is_some() {
+            Some(TerminalStatus::Permission)
+        } else if self.pending_oauth.is_some()
+            && self
+                .login_attempt
+                .as_ref()
+                .is_none_or(|attempt| !attempt.submitting)
+        {
+            Some(TerminalStatus::Auth)
+        } else {
+            TerminalStatus::for_card(
+                self.active_ask_ui
+                    .as_ref()
+                    .and_then(|card| card.request.request.questions.get(card.question_index)),
+                self.active_extension_ui.as_ref(),
+            )
+            .or_else(|| {
+                (!matches!(self.agent_state, AgentState::Idle)).then_some(TerminalStatus::Working)
+            })
+        };
+        self.program_status.refresh(foreground);
         let became_busy = !was_busy && !matches!(self.agent_state, AgentState::Idle);
         let spinner_became_visible = !was_spinner_visible && self.spinner_visible();
         let result = if became_busy || spinner_became_visible {
@@ -4435,6 +4559,13 @@ impl PiApp {
                         return None;
                     }
                 }
+            }
+
+            // Prompt navigation follows modal pickers so an arrow or Enter
+            // cannot answer a card hidden behind a selector. It still takes
+            // priority over editor bindings and completion acceptance.
+            if self.handle_ask_card_navigation(key) || self.handle_extension_card_navigation(key) {
+                return None;
             }
 
             // Handle autocomplete navigation when dropdown is open.
