@@ -814,6 +814,7 @@ fn main_impl() -> Result<()> {
     let Some((mut cli, extension_flags, raw_args)) = parse_cli_from_env()? else {
         return Ok(());
     };
+    pi::interactive::configure_terminal_resume_for_cli(&raw_args);
 
     validate_fetch_models_is_standalone(&cli, &extension_flags, &raw_args)?;
     if cli.version {
@@ -3126,18 +3127,16 @@ async fn run(
         secrets: config.secrets.clone(),
     };
 
+    // The same registry the pre-warmed extension runtime resolves
+    // `pi.tool` hostcalls through (bd-4t6oz).
+    let mut agent = Agent::with_shared_tools(provider, shared_tools.clone(), agent_config);
+    agent.restore_session_plan_restrictions(&session)?;
     let session_arc = Arc::new(Mutex::new(session));
     let compaction_settings =
         config.resolved_compaction_settings(selection.model_entry.model.context_window);
-    let mut agent_session = AgentSession::new(
-        // The same registry the pre-warmed extension runtime resolves
-        // `pi.tool` hostcalls through (bd-4t6oz).
-        Agent::with_shared_tools(provider, shared_tools.clone(), agent_config),
-        session_arc,
-        !cli.no_session,
-        compaction_settings,
-    )
-    .with_runtime_handle(runtime_handle.clone());
+    let mut agent_session =
+        AgentSession::new(agent, session_arc, !cli.no_session, compaction_settings)
+            .with_runtime_handle(runtime_handle.clone());
     agent_session.set_child_fallback_policy(cli.subagent_fallback_policy.clone());
     agent_session.set_api_key_override(cli.api_key.clone());
     agent_session.set_memory_settings(config.memory.as_ref());
@@ -6542,12 +6541,17 @@ fn handle_commit(
     // 1. If --all specified, stage untracked files
     if stage_all {
         let mut add_cmd = std::process::Command::new("git");
-        add_cmd.arg("add").arg("-A").current_dir(cwd);
+        add_cmd
+            .env_remove("OSC7577_TOKEN")
+            .arg("add")
+            .arg("-A")
+            .current_dir(cwd);
         let _ = add_cmd.status();
     }
 
     // 2. Query git status --porcelain
     let status_out = std::process::Command::new("git")
+        .env_remove("OSC7577_TOKEN")
         .arg("status")
         .arg("--porcelain")
         .current_dir(cwd)
@@ -6597,6 +6601,7 @@ fn handle_commit(
 
     // 4. Query git diff (staged + unstaged)
     let diff_out = std::process::Command::new("git")
+        .env_remove("OSC7577_TOKEN")
         .arg("diff")
         .arg("HEAD")
         .current_dir(cwd)

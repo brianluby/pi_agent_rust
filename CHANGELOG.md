@@ -16,6 +16,8 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Added
 
+- **Authenticated terminal session restoration (OSC 7577).**
+  Classic TUI and FrankenTUI advertise the exact saved session and working directory after an accepted save, including during the first active turn. Resume commands preserve reviewed launch restrictions and the current approval mode, omit prompts and credentials, and decline unsupported launch authority. Explicit quit and committed session replacement retire old records; terminal loss retains them, and foreground reacquisition issues a fresh authenticated report.
 - **Morse inference provider and public model discovery (`#291`).**
   Added the `morse` OpenAI-compatible provider preset (`MORSE_API_KEY`, `https://inference.trymorse.ai/v1`), restricted `/v1/models` discovery for Morse to executable `chat` models, parsed Morse top-level `reasoning_efforts`, and forwarded plain `reasoning_effort` on Chat Completions requests for reasoning-capable models.
 - **Complete JSON provider endpoints, OpenRouter tool-turn reasoning, and Copilot routing.**
@@ -63,6 +65,20 @@ Repository: <https://github.com/Dicklesworthstone/pi_agent_rust>
 
 ### Fixed
 
+- **Recovered plan ownership follows classic TUI and RPC navigation.**
+  Startup, session replacement, branch navigation, and forks restore checkpoint-only planning restrictions and bind durable submission to the accepted session. Copied fork checkpoints receive the new session identity before saving; invalid targets preserve current approval and files. Recovered proposals require fresh review, disabled built-ins stay off, and goal/ACP replay keeps unreadable histories read-only.
+- **File stream cancellation prevents unintended transfers.**
+  `fs.createReadStream`, `fs.createWriteStream`, and `FileHandle` streams honor constructor `AbortSignal` options. Already cancelled pathname streams cannot create or truncate files; active cancellation settles queued writes and stops reads while preserving descriptor ownership and cleanup policy.
+- **Recovered planning sessions can submit durable proposals.**
+  SDK startup restores the session-owned `submit_plan` tool after extension loading, so a reopened read-only session can finish planning through fresh review. Shared branch/retry installation validates checkpoint-only restrictions before saving and installs the recovered gate and tool only after persistence succeeds, preserving current approval on invalid targets or failed saves.
+- **Saved planning restrictions survive session startup.**
+  CLI and SDK session startup restore the selected branch's saved planning restrictions, including checkpoint-only records. Previous approvals reopen in read-only planning and require a fresh review; malformed current checkpoints stop startup. Restoration preserves explicit disabled-tool policy and does not replay old prompts, model-role ownership, or provider turns.
+- **Private terminal restore credentials stay out of tools and extensions.**
+  Strip `OSC7577_TOKEN` at standard and PTY process admission, including explicit environment overrides, and from package, credential, Git/SSH, and other helper processes. Extension environment snapshots and secret-broker overrides cannot disclose it or broaden a caller-supplied snapshot after filtering.
+- **Extension stream cancellation owns queued work and adapter cleanup.**
+  `Readable`, `Writable`, `Duplex`, `Transform`, and `PassThrough` now honor constructor `AbortSignal` options, refuse work after cancellation, and retain asynchronous iterator/Web-stream cleanup until it finishes. Completion retires signal listeners, and failed Web adapter acquisition cannot cancel another reader or writer.
+- **Encoded extension stream producers preserve binary data.**
+  `Readable.push(chunk, encoding)` now decodes producer hex/base64/other string encodings before buffering, accounts for the decoded byte length, honors `defaultEncoding`, and feeds split characters through the consumer's stateful decoder. Invalid string encodings fail before changing queued data; object-mode values remain intact.
 - **Shared TypeScript Pi settings warnings (`#287`).**
   Stopped reporting settings belonging to Pi's TypeScript implementation (`cacheWarming`, `defaultProjectTrust`, `enableInstallTelemetry`, `extensionChangelogVersions`, `showCacheMissNotices`, `terminal.showTerminalProgress`, `warnings`, etc.) as unrecognised settings while still warning on typos.
 - **Node/Web stream backpressure, decoding, corking, and file-stream lifecycle.**

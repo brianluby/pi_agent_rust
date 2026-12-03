@@ -906,6 +906,165 @@ fn program_status_tracks_classic_approval_and_turn_outcome() {
 }
 
 #[test]
+fn classic_resume_follows_accepted_saves_and_retires_replaced_sessions() {
+    let dir = tempdir();
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let mut app = build_test_app(dir.path().to_path_buf());
+    app.save_enabled = true;
+    let session_id = {
+        let mut session = app.session.try_lock().expect("session");
+        session.session_dir = Some(dir.path().to_path_buf());
+        session.reserve_persistence_path().expect("reserved path");
+        session.header.id.clone()
+    };
+    let _ = app.update(Message::new(PiMsg::System(String::from("unsaved"))));
+    assert!(app.program_resume.target_session().is_none());
+    {
+        let mut session = app.session.try_lock().expect("session");
+        runtime.block_on(session.save()).expect("accepted save");
+    }
+    let _ = app.update(Message::new(PiMsg::System(String::from("saved"))));
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
+    app.save_enabled = false;
+    app.refresh_program_resume();
+    assert!(app.program_resume.target_session().is_none());
+    app.save_enabled = true;
+    app.refresh_program_resume();
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
+
+    let replacement_id = {
+        let mut session = app.session.try_lock().expect("session");
+        *session = Session::in_memory();
+        session.session_dir = Some(dir.path().to_path_buf());
+        session.header.id.clone()
+    };
+    let _ = app.update(Message::new(PiMsg::System(String::from("replacement"))));
+    assert!(app.program_resume.target_session().is_none());
+    {
+        let mut session = app.session.try_lock().expect("session");
+        runtime.block_on(session.save()).expect("replacement save");
+    }
+    app.refresh_program_resume();
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(replacement_id.as_str())
+    );
+    let _ = app.quit_cmd();
+    app.refresh_program_resume();
+    assert!(app.program_resume.target_session().is_none());
+}
+
+#[test]
+fn classic_resume_approval_tracks_live_restrictions_before_journal_or_frame_refresh() {
+    use crate::approval::ApprovalMode;
+
+    let dir = tempdir();
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let mut stored = Session::in_memory();
+    stored.session_dir = Some(dir.path().to_path_buf());
+    runtime.block_on(stored.save()).expect("accepted save");
+    let session_id = stored.header.id.clone();
+    let (mut app, _receiver, events) =
+        classic_plan_fixture(dir.path().to_path_buf(), &runtime, stored, true);
+    let state = app
+        .agent
+        .try_lock()
+        .expect("agent")
+        .approval_state()
+        .expect("configured approval");
+    state.set_mode(ApprovalMode::Yolo);
+    app.refresh_program_resume();
+    assert_eq!(app.program_resume.approval_mode(), Some(ApprovalMode::Yolo));
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
+
+    // Live policy changes even if the optional journal append cannot acquire
+    // its lock. Reporting must not wait for another frame or successful save.
+    let store = Arc::clone(&app.session);
+    let guard = store.try_lock().expect("hold session journal");
+    let _ = app.submit_message("/approval always-ask");
+    assert_eq!(state.mode(), ApprovalMode::AlwaysAsk);
+    assert_eq!(
+        app.program_resume.approval_mode(),
+        Some(ApprovalMode::AlwaysAsk)
+    );
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
+    drop(guard);
+
+    // A running turn owns the agent lock. It must retain the known current
+    // restriction while session receipt refreshes continue independently.
+    let owner = Arc::clone(&app.agent);
+    let guard = owner.try_lock().expect("hold live agent");
+    app.refresh_program_resume();
+    let _ = app.submit_message("/approval yolo");
+    assert_eq!(state.mode(), ApprovalMode::AlwaysAsk);
+    assert_eq!(
+        app.program_resume.approval_mode(),
+        Some(ApprovalMode::AlwaysAsk)
+    );
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(session_id.as_str())
+    );
+    assert_eq!(events.load(Ordering::SeqCst), 0);
+    drop(guard);
+}
+
+#[test]
+fn classic_new_retires_resume_at_commit_without_a_following_ui_update() {
+    let dir = tempdir();
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let mut app = build_test_app(dir.path().to_path_buf());
+    app.save_enabled = true;
+    let old_id = {
+        let mut session = app.session.try_lock().expect("session");
+        session.session_dir = Some(dir.path().to_path_buf());
+        runtime.block_on(session.save()).expect("accepted save");
+        session.header.id.clone()
+    };
+    app.refresh_program_resume();
+    assert_eq!(app.program_resume.target_session(), Some(old_id.as_str()));
+
+    let store = Arc::clone(&app.session);
+    let guard = store.try_lock().expect("hold session lock");
+    let _ = app.submit_message("/new");
+    assert_eq!(app.displayed_session_id.as_deref(), Some(old_id.as_str()));
+    assert_eq!(
+        app.program_resume.target_session(),
+        Some(old_id.as_str()),
+        "a refused /new must keep the current saved session"
+    );
+    drop(guard);
+
+    // Invoke the synchronous command directly, without update()'s later
+    // session refresh hiding a missing clear at the identity boundary.
+    let _ = app.submit_message("/new");
+    let guard = store.try_lock().expect("replacement session");
+    assert_ne!(guard.header.id, old_id);
+    assert_eq!(
+        app.displayed_session_id.as_deref(),
+        Some(guard.header.id.as_str())
+    );
+    assert!(
+        app.program_resume.target_session().is_none(),
+        "/new must retire the old command before returning"
+    );
+    app.refresh_program_resume();
+    assert!(app.program_resume.target_session().is_none());
+}
+
+#[test]
 fn classic_ask_duplicate_typed_selections_deliver_one_valid_answer_per_option() {
     let dir = tempdir();
     let mut app = build_test_app(dir.path().to_path_buf());
@@ -1922,6 +2081,114 @@ fn classic_review_id(report: &str) -> String {
         .find_map(|line| line.strip_prefix("Review ID: "))
         .expect("the displayed proposal has a review capability")
         .to_string()
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn classic_fork_rebinds_selected_checkpoints_before_saving_and_requires_fresh_review() {
+    for saved_state in ["invalid_checkpoint", "invalid_mode", "valid"] {
+        let dir = tempdir();
+        let sessions = dir.path().join("sessions");
+        let runtime = RuntimeBuilder::current_thread()
+            .with_reactor(asupersync::runtime::reactor::create_reactor().unwrap())
+            .build()
+            .unwrap();
+        let mut source = Session::create_with_dir(Some(sessions.clone()));
+        source.header.cwd = dir.path().display().to_string();
+        let source_id = source.header.id.clone();
+        let checkpoint = source.append_custom_entry(
+            "plan_checkpoint".to_string(),
+            Some(json!({
+                "schema": if saved_state == "invalid_checkpoint" {
+                    "invalid"
+                } else {
+                    "pi.plan.checkpoint.v1"
+                },
+                "sessionId": source_id,
+                "mode": "approved",
+                "plan": "The copied plan must be reviewed again",
+            })),
+        );
+        if saved_state == "invalid_mode" {
+            source.append_custom_entry("plan_mode".to_string(), Some(json!({"mode": "invalid"})));
+        }
+        let selection = source.append_message(SessionMessage::User {
+            content: UserContent::Text("Continue from the saved proposal".to_string()),
+            timestamp: Some(0),
+        });
+        runtime.block_on(source.save()).unwrap();
+        let source_path = source.path.clone().unwrap();
+        let source_bytes = std::fs::read(&source_path).unwrap();
+        let file_count = std::fs::read_dir(&sessions).unwrap().count();
+        let (mut app, mut receiver, events) =
+            classic_plan_fixture(dir.path().to_path_buf(), &runtime, source, true);
+        runtime.block_on(async {
+            assert!(app.handle_slash_fork(&selection).is_none());
+            assert_eq!(app.agent_state, AgentState::Processing);
+            let terminal = classic_plan_event(&mut receiver).await;
+            if saved_state != "valid" {
+                let PiMsg::AgentError(error) = terminal else {
+                    panic!("invalid inherited checkpoint must reject the fork");
+                };
+                assert!(error.contains("PLAN_CHECKPOINT_INVALID"));
+                assert_eq!(app.session.try_lock().unwrap().header.id, source_id);
+                assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), file_count);
+                assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes);
+                return;
+            }
+            assert!(matches!(terminal, PiMsg::ConversationReset { .. }));
+            assert!(app.handle_pi_message(terminal).is_none());
+            let restore = classic_plan_event(&mut receiver).await;
+            assert!(matches!(restore, PiMsg::SetEditorText { .. }));
+            assert!(app.handle_pi_message(restore).is_none());
+            let (fork_id, fork_path) = {
+                let fork = app.session.try_lock().unwrap();
+                assert_ne!(fork.header.id, source_id);
+                let SessionEntry::Custom(inherited) = fork.get_entry(&checkpoint).unwrap() else {
+                    panic!("selected checkpoint retained");
+                };
+                let data = inherited.data.as_ref().unwrap();
+                assert_eq!(data["sessionId"], fork.header.id);
+                assert_eq!(data["mode"], "pending_approval");
+                (
+                    fork.header.id.clone(),
+                    fork.path.clone().expect("fork saved before installation"),
+                )
+            };
+            let state = app.agent.try_lock().unwrap().plan_state();
+            assert_eq!(state.mode(), crate::plan::PlanMode::Planning);
+            assert!(!state.allows_effects(crate::tools::ToolEffects::write()));
+            assert_eq!(
+                app.agent.try_lock().unwrap().system_prompt(),
+                Some(CLASSIC_PLAN_INSTRUCTIONS)
+            );
+            assert!(
+                app.agent
+                    .try_lock()
+                    .unwrap()
+                    .handle
+                    .pending_plan_review()
+                    .unwrap()
+                    .is_none()
+            );
+            let output = classic_submit_plan(&app, "Fresh proposal for this fork").await;
+            assert_eq!(output.details.unwrap()["checkpointPersistence"], "saved");
+            let report = classic_plan_command(&mut app, &mut receiver, "review").await;
+            let review = classic_review_id(&report);
+            let approved =
+                classic_plan_command(&mut app, &mut receiver, &format!("approve {review}")).await;
+            assert!(approved.contains("Saved to the session"));
+            assert_eq!(state.mode(), crate::plan::PlanMode::Approved);
+            let reopened = Session::open(fork_path.to_str().unwrap()).await.unwrap();
+            assert_eq!(reopened.header.id, fork_id);
+            assert_eq!(
+                crate::plan::startup_plan_mode(&reopened).unwrap(),
+                crate::plan::PlanMode::Approved
+            );
+            assert_eq!(std::fs::read(&source_path).unwrap(), source_bytes);
+            assert_eq!(events.load(Ordering::SeqCst), 0);
+        });
+    }
 }
 
 #[test]

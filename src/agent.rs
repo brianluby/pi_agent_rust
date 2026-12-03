@@ -2624,6 +2624,30 @@ impl Agent {
         self.plan_state.clone()
     }
 
+    /// Restore the selected saved branch's restrictions on a freshly built agent.
+    ///
+    /// Startup must not turn a persisted planning session into an unrestricted
+    /// one. Approval, proposal identity, prompt pins and model-role ownership
+    /// are memory-only: saved Approved/PendingApproval modes require fresh
+    /// review and therefore reopen as read-only Planning. This never mounts
+    /// tools and honors a launch that explicitly disabled built-ins.
+    /// Call before startup hooks, while the new Session is still exclusively
+    /// owned, rather than relying on a best-effort lock after publication.
+    ///
+    /// # Errors
+    /// Returns an error when the selected branch's current plan checkpoint is
+    /// malformed, foreign, or has invalid ancestry. Startup must not continue
+    /// with unrestricted tools after a failed restoration.
+    pub fn restore_session_plan_restrictions(&mut self, session: &Session) -> Result<()> {
+        let mode = if self.tools.snapshot().builtins_disabled() {
+            crate::plan::PlanMode::Off
+        } else {
+            crate::plan::startup_plan_mode(session)?
+        };
+        self.plan_state.reset_for_session(mode);
+        Ok(())
+    }
+
     /// Reset memory-only state that belongs to the active Session identity.
     ///
     /// Secret placeholders are intentionally predictable within one Session,
@@ -8326,7 +8350,7 @@ impl Drop for AtomicBoolGuard {
 /// Bind a generated context edit to its exact source and persistence target.
 /// Provider and extension callbacks may inspect or change the store while a
 /// summary runs. These bytes remain local and are checked under the store lock.
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SessionEditSnapshot {
     path: Option<PathBuf>,
     session_dir: Option<PathBuf>,
@@ -15598,7 +15622,10 @@ mod extensions_integration_tests {
                         .load(Ordering::SeqCst)
                 );
                 let stored = session.lock(cx.cx()).await.expect("stored session");
-                assert!(source == SessionEditSnapshot::capture(&stored).expect("final snapshot"));
+                assert_eq!(
+                    source,
+                    SessionEditSnapshot::capture(&stored).expect("final snapshot")
+                );
                 assert_eq!(
                     stored.autosave_metrics().coalesced_mutations,
                     metrics_before.coalesced_mutations,
@@ -20485,7 +20512,10 @@ mod abort_tests {
                 .ensure_provider_reentry_allowed()
                 .expect("cancelled preparation must not quarantine the session");
             let current = store.lock(cx.cx()).await.expect("current session");
-            assert!(SessionEditSnapshot::capture(&current).expect("current snapshot") == source);
+            assert_eq!(
+                SessionEditSnapshot::capture(&current).expect("current snapshot"),
+                source
+            );
             drop(current);
             assert_eq!(
                 std::fs::read(&path).expect("unchanged durable source"),
@@ -26275,7 +26305,7 @@ impl AgentSession {
         // existing entry or the empty root must retire its review and pin.
         // Walk only candidate additions, so ordinary append transactions do
         // not scan the complete transcript.
-        let branch_prompt = if replace_context {
+        let branch_plan = if replace_context {
             let mut anchor = candidate.leaf_id();
             let mut remaining = candidate.entries.len();
             while let Some(id) = anchor {
@@ -26296,11 +26326,17 @@ impl AgentSession {
                     .as_deref();
             }
             if anchor != live.leaf_id() || candidate.header.id != live.header.id {
-                Some(crate::plan::replacement_system_prompt(
-                    &self.agent,
-                    &self.session,
-                    live,
-                )?)
+                // Validate the selected checkpoint before saving or retiring
+                // current approval. Raw PlanState clients can journal only a
+                // checkpoint, so legacy mode rows are not sufficient here.
+                let mode = if self.agent.shared_tools().snapshot().builtins_disabled() {
+                    crate::plan::PlanMode::Off
+                } else {
+                    crate::plan::startup_plan_mode(&candidate)?
+                };
+                let prompt =
+                    crate::plan::replacement_system_prompt(&self.agent, &self.session, live)?;
+                Some((prompt, mode))
             } else {
                 None
             }
@@ -26350,11 +26386,10 @@ impl AgentSession {
             self.invalidate_background_compaction();
             self.agent.replace_messages(messages);
         }
-        if let Some(prompt) = branch_prompt {
-            self.agent
-                .plan_state()
-                .reset_for_session(crate::plan::replayed_plan_mode(live));
+        if let Some((prompt, mode)) = branch_plan {
+            self.agent.plan_state().reset_for_session(mode);
             self.agent.set_system_prompt(prompt);
+            crate::plan::bind_recovered_plan_submission(self, live);
         }
         if save_enabled {
             admission.clear();

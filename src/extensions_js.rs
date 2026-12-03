@@ -15692,6 +15692,7 @@ function __queueMicrotaskPolyfill(fn) {
 export function createReadStream(path, opts) {
   const options = typeof opts === "string" ? { encoding: opts }
     : opts && typeof opts === "object" ? opts : {};
+  const signal = options.signal;
   const encoding = typeof options.encoding === "string" ? options.encoding : null;
   const highWaterMark = options.highWaterMark ?? 64 * 1024;
   const suppliedFd = options.fd ?? null;
@@ -15715,8 +15716,12 @@ export function createReadStream(path, opts) {
   // including its coercion; each pull rechecks descriptor and path authority.
   const owner = { extensionId: __pi_vfs.currentExtensionId() };
   const sourcePath = suppliedFd === null ? __pi_vfs.absoluteInputPath(String(path ?? "")) : null;
-  let ownedFd = null;
-  let fdEntry = null;
+  // Validate supplied ownership before the Readable constructor subscribes
+  // to cancellation. A rejected descriptor must not leave a signal listener
+  // behind or let its aborted cleanup close another extension's handle.
+  let ownedFd = suppliedFd === null ? null : handleDescriptor ? handleDescriptor() : suppliedFd;
+  let fdEntry = ownedFd === null ? null : __pi_vfs.getFdEntry(ownedFd);
+  if (fdEntry) __pi_vfs.assertFdOwner(fdEntry, "read");
   let position = start ?? null;
   let bytesRead = 0;
   const closeOwnedFd = () => {
@@ -15760,6 +15765,7 @@ export function createReadStream(path, opts) {
   };
 
   const stream = new Readable({
+    signal,
     encoding: encoding || undefined,
     highWaterMark,
     autoDestroy: autoClose,
@@ -15779,23 +15785,14 @@ export function createReadStream(path, opts) {
     },
   });
   stream.path = sourcePath === null ? undefined : __pi_vfs.normalizePath(sourcePath);
-  stream.fd = null;
+  stream.fd = ownedFd;
   Object.defineProperty(stream, "bytesRead", { get: () => bytesRead });
-  if (suppliedFd !== null) {
-    // Claim only a descriptor belonging to this creator, including when the
-    // stream is destroyed before its first pull.
-    const fd = handleDescriptor ? handleDescriptor() : suppliedFd;
-    const entry = __pi_vfs.getFdEntry(fd);
-    __pi_vfs.assertFdOwner(entry, "read");
-    ownedFd = fd;
-    fdEntry = entry;
-    stream.fd = fd;
-  }
   return stream;
 }
 export function createWriteStream(path, opts) {
   const options = typeof opts === "string" ? { encoding: opts }
     : opts && typeof opts === "object" ? opts : {};
+  const signal = options.signal;
   const encoding = options.encoding ?? "utf8";
   const flags = options.flags ?? "w";
   const highWaterMark = options.highWaterMark ?? 64 * 1024;
@@ -15861,6 +15858,7 @@ export function createWriteStream(path, opts) {
   };
 
   const stream = new Writable({
+    signal,
     highWaterMark,
     autoDestroy: autoClose,
     write(chunk, chunkEncoding, callback) {
@@ -15906,7 +15904,9 @@ export function createWriteStream(path, opts) {
   };
   // Validate Writable options before opening/truncating any file. Open errors
   // are observable by listeners attached immediately after construction.
-  try { requireOpen(); }
+  // Pre-aborted construction owns a supplied descriptor for deferred cleanup,
+  // but must never create or truncate a pathname before that cleanup runs.
+  try { if (!stream.destroyed || suppliedFd !== null) requireOpen(); }
   catch (error) {
     openError = error;
     __queueMicrotaskPolyfill(() => stream.destroy(error));
@@ -17701,9 +17701,40 @@ function __normalizeChunk(chunk, encoding) {
   return encoding ? String(chunk) : chunk;
 }
 
+const __streamAbortStates = new WeakMap();
+
+function __streamDetachSignal(stream) {
+  const state = __streamAbortStates.get(stream);
+  if (!state) return;
+  __streamAbortStates.delete(stream);
+  state.active = false;
+  try { state.signal.removeEventListener("abort", state.onAbort); } catch (_) {}
+}
+
+function __streamAttachSignal(stream, signal) {
+  if (signal === undefined || signal === null || stream.destroyed) return;
+  const state = { signal, active: true, initializing: true, onAbort: null };
+  state.onAbort = () => {
+    if (state.active && signal.aborted && !stream.destroyed) stream.destroy(__streamAbortError(signal));
+  };
+  __streamAbortStates.set(stream, state);
+  try {
+    // A synthetic abort event is not an aborted signal and must not consume
+    // the real cancellation listener. The accepted abort removes it below.
+    if (!signal.aborted) signal.addEventListener("abort", state.onAbort);
+    if (signal.aborted) state.onAbort();
+  } catch (error) {
+    __streamDetachSignal(stream);
+    throw error;
+  } finally {
+    state.initializing = false;
+  }
+}
+
 class Stream extends EventEmitter {
   constructor(opts = {}) {
     super();
+    __streamValidateSignal(opts.signal ?? undefined);
     this.destroyed = false;
     this.closed = false;
     this.errored = null;
@@ -17717,8 +17748,10 @@ class Stream extends EventEmitter {
 
   destroy(err) {
     if (this.destroyed) return this;
+    const deferred = __streamAbortStates.get(this)?.initializing === true;
     this.destroyed = true;
     this.errored = err ? __streamToError(err) : this.errored;
+    __streamDetachSignal(this);
     __abortWrites(this, this.errored || __streamError("ERR_STREAM_DESTROYED", "stream destroyed"));
     let completed = false;
     const done = (error) => {
@@ -17729,8 +17762,15 @@ class Stream extends EventEmitter {
       this.closed = true;
       this.emit("close");
     };
-    try { this._destroy(this.errored, done); }
-    catch (error) { done(error); }
+    const destroy = () => {
+      try { this._destroy(this.errored, done); }
+      catch (error) { done(error); }
+    };
+    // Already-aborted construction fences reads and writes immediately, but
+    // subclasses and adapters must finish installing their cleanup owners
+    // before _destroy runs. Callers also need time to attach error observers.
+    if (deferred) __streamQueueMicrotask(destroy);
+    else destroy();
     return this;
   }
 }
@@ -17746,6 +17786,7 @@ class Readable extends Stream {
     this._readableState = {
       flowing: null, ended: false, endEmitted: false, encoding: null,
       objectMode, highWaterMark, length: 0, reading: false,
+      defaultEncoding: __streamEncoding(opts.defaultEncoding ?? "utf8"),
     };
     this._readImpl = typeof opts.read === "function" ? opts.read.bind(this) : null;
     this._readScheduled = false;
@@ -17762,6 +17803,9 @@ class Readable extends Stream {
     this._pipeBlocked = new Set();
     this._autoDestroy = opts.autoDestroy !== false;
     if (opts.encoding) this.setEncoding(opts.encoding);
+    // Duplex owns initialization of both queues before cancellation can
+    // retire them; its constructor attaches the shared signal exactly once.
+    if (!(this instanceof Duplex)) __streamAttachSignal(this, opts.signal);
   }
 
   get readableEnded() { return this._readableState.endEmitted; }
@@ -17918,6 +17962,7 @@ class Readable extends Stream {
       if (this.destroyed || this._queue.length > 0 || this._readableState.endEmitted) return;
       this._readableState.endEmitted = true;
       this.readable = false;
+      __streamRetireCompletedSignal(this);
       this.emit("end");
       __maybeDestroyStream(this);
     });
@@ -17939,7 +17984,7 @@ class Readable extends Stream {
     this._wakeRead();
   }
 
-  push(chunk) {
+  push(chunk, encoding) {
     if (this.destroyed || this._readableState.ended) return false;
     if (chunk === null) {
       this._readableState.reading = false;
@@ -17957,8 +18002,15 @@ class Readable extends Stream {
       this._wakeRead();
       return false;
     }
-    const bytes = this._readableState.objectMode ? chunk : __normalizeChunk(chunk, null);
+    let bytes = this._readableState.objectMode ? chunk : __normalizeChunk(chunk, null);
     if (!this._readableState.objectMode) {
+      if (typeof bytes === "string") {
+        // Producer encoding describes the incoming bytes, independently of
+        // setEncoding() on the consumer. Decode hex/base64 before accounting
+        // for pressure or passing bytes to the stateful output decoder.
+        const sourceEncoding = __streamEncoding(encoding || this._readableState.defaultEncoding);
+        if (sourceEncoding !== this._readableState.encoding) bytes = Buffer.from(bytes, sourceEncoding);
+      }
       if (bytes === undefined || ((typeof bytes === "string" || bytes instanceof Uint8Array) && bytes.length === 0)) {
         // Empty bytes do not complete an outstanding _read(). Re-entering
         // its hook here would spin forever on a temporarily empty source.
@@ -18323,6 +18375,8 @@ class Readable extends Stream {
   }
 
   static from(iterable, opts = {}) {
+    const signal = opts.signal;
+    __streamValidateSignal(signal ?? undefined);
     // Node treats a Buffer or string as a single payload. Iterating a Buffer
     // would deliver numbers to object-mode consumers and fail byte-mode pipes.
     const source = typeof iterable === "string" || Buffer.isBuffer(iterable) ? [iterable] : iterable;
@@ -18330,7 +18384,7 @@ class Readable extends Stream {
     if (!iterator || typeof iterator.next !== "function") {
       throw new TypeError("Readable.from expects an iterable");
     }
-    const readable = new Readable({ objectMode: true, ...opts });
+    const readable = new Readable({ objectMode: true, ...opts, signal: undefined });
     let complete = false;
     let closing = null;
     let sourceFailure = null;
@@ -18392,6 +18446,7 @@ class Readable extends Stream {
         finishReading();
       }
     })();
+    __streamAttachSignal(readable, signal);
     return readable;
   }
 
@@ -18399,7 +18454,11 @@ class Readable extends Stream {
     if (!webReadable || typeof webReadable.getReader !== "function") {
       throw new Error("Readable.fromWeb expects a Web ReadableStream");
     }
-    const readable = new Readable(opts);
+    const signal = opts.signal;
+    __streamValidateSignal(signal ?? undefined);
+    // A rejected getReader() must not leave an abort listener retaining an
+    // unreachable adapter. Bind only after reader ownership is established.
+    const readable = new Readable({ ...opts, signal: undefined });
     const reader = webReadable.getReader();
     let complete = false;
     let released = false;
@@ -18482,6 +18541,7 @@ class Readable extends Stream {
         finishReading();
       }
     })();
+    __streamAttachSignal(readable, signal);
     return readable;
   }
 
@@ -18628,13 +18688,18 @@ function __streamError(code, message) {
   return error;
 }
 
-function __maybeDestroyStream(stream) {
-  if (stream._autoDestroy && !stream.destroyed &&
-      (!stream._readableState || stream._readableState.endEmitted) &&
-      (!stream._writableState || stream._writableState.finished)) stream.destroy();
+function __streamRetireCompletedSignal(stream) {
+  const complete = (!stream._readableState || stream._readableState.endEmitted) &&
+    (!stream._writableState || stream._writableState.finished);
+  if (complete) __streamDetachSignal(stream);
+  return complete;
 }
 
-function __writableEncoding(encoding) {
+function __maybeDestroyStream(stream) {
+  if (__streamRetireCompletedSignal(stream) && stream._autoDestroy && !stream.destroyed) stream.destroy();
+}
+
+function __streamEncoding(encoding) {
   if (typeof encoding !== "string" || !Buffer.isEncoding(encoding)) {
     const error = new TypeError("Unknown encoding: " + String(encoding));
     error.code = "ERR_UNKNOWN_ENCODING";
@@ -18653,7 +18718,7 @@ function __initWritable(stream, opts) {
     ended: false, finished: false, finalizing: false, error: null,
     queue: [], active: null, length: 0, needDrain: false, corked: 0,
     decodeStrings: opts.decodeStrings !== false,
-    defaultEncoding: __writableEncoding(opts.defaultEncoding ?? "utf8"),
+    defaultEncoding: __streamEncoding(opts.defaultEncoding ?? "utf8"),
     highWaterMark, objectMode, endCallbacks: [],
   };
   stream.writable = true;
@@ -18707,6 +18772,7 @@ function __finishWritable(stream) {
       state.finished = true;
       stream.writable = false;
       for (const callback of state.endCallbacks.splice(0)) __writeCallback(callback, null);
+      __streamRetireCompletedSignal(stream);
       stream.emit("finish");
       __maybeDestroyStream(stream);
     });
@@ -18723,7 +18789,7 @@ function __writableChunk(state, chunk, encoding) {
   }
   if (state.objectMode) return { chunk, encoding, size: 1 };
   if (typeof chunk === "string") {
-    encoding = __writableEncoding(encoding || state.defaultEncoding);
+    encoding = __streamEncoding(encoding || state.defaultEncoding);
     if (state.decodeStrings) chunk = Buffer.from(chunk, encoding);
   } else if (!ArrayBuffer.isView(chunk)) {
     const error = new TypeError("writable chunk must be a string or byte buffer");
@@ -18782,6 +18848,7 @@ class Writable extends Stream {
   constructor(opts = {}) {
     super(opts);
     __initWritable(this, opts);
+    __streamAttachSignal(this, opts.signal);
   }
 
   get writableEnded() { return this._writableState.ended; }
@@ -18880,6 +18947,8 @@ class Writable extends Stream {
       throw new Error("Writable.fromWeb expects a Web WritableStream");
     }
     let writer;
+    const signal = opts.signal;
+    __streamValidateSignal(signal ?? undefined);
     let released = false;
     let closing = false;
     const release = () => {
@@ -18889,6 +18958,7 @@ class Writable extends Stream {
     };
     const writable = new Writable({
       ...opts,
+      signal: undefined,
       write(chunk, _encoding, callback) {
         Promise.resolve().then(() => writer.write(chunk))
           .then(() => callback(null))
@@ -18919,6 +18989,7 @@ class Writable extends Stream {
     }, error => {
       if (!released && !writable.destroyed) writable.destroy(__streamToError(error));
     });
+    __streamAttachSignal(writable, signal);
     return writable;
   }
 
@@ -19109,6 +19180,7 @@ class Duplex extends Readable {
   constructor(opts = {}) {
     super(opts);
     __initWritable(this, opts);
+    __streamAttachSignal(this, opts.signal);
   }
 
   get writableEnded() { return this._writableState.ended; }
@@ -34265,10 +34337,12 @@ mod tests {
         // at node:fs import time adds 119 bytes (ca7c4bc25).
         // Removing createWriteStream no-op cork/uncork overrides in favor of
         // real Writable corking removes 62 bytes (4091581a1).
+        // Constructor signals cancel file transfers without opening pre-aborted
+        // paths or changing the ownership of supplied descriptors.
         (
             "node:fs",
-            112_139,
-            "14e74db09343bd6095c9e11897db7a58983b1358482dfb7003dbe9b03c935d58",
+            112_468,
+            "6004a43503f16543a2e1f99e824006c0d73c4543683c02f961c26ba4b24e1307",
         ),
         // Recursive chokidar adapters reuse the admitted polling lifecycle.
         // The bridge adds a read-only reset generation and scheduler clock;
@@ -34308,10 +34382,14 @@ mod tests {
         // Direct Web ReadableStream/WritableStream/TransformStream pipeline
         // stages, object-mode value preservation, null refusal, and owned
         // cancellation teardown add 3_119 reviewed bytes (53d08a36e).
+        // Producer string encodings normalize before byte accounting and
+        // stateful consumer decoding; object-mode payloads retain identity.
+        // Constructor signals fence work immediately, retain adapter cleanup,
+        // and retire listeners only after all owned stream sides complete.
         (
             "node:stream",
-            73_989,
-            "b32d08e6442ac6c7b2cb005f3d659121d77e876a78fc960ee434865b973a9a86",
+            77_291,
+            "cf7c226fe388ee0739811616a0635df26dd30927bd8a1b628be86d42f7f110e8",
         ),
         // First receipt for node:zlib: its 3,065-byte whole-buffer subset
         // grows to 10,729 bytes with native incremental Transform factories,
@@ -50860,6 +50938,312 @@ globalThis.retainedDecompressor = new DecompressionStream('deflate');
     }
 
     #[test]
+    fn pijs_readable_push_preserves_producer_encodings_and_binary_consumers() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, PassThrough, promises } = await import('node:stream');
+const source = new Readable({ highWaterMark: 6 });
+check(source.push('00ff', 'hex') && source.readableLength === 2, 'hex push counts decoded bytes');
+check(source.push('AQID', 'base64') && source.readableLength === 5, 'base64 push counts decoded bytes');
+check(!source.push('é') && source.readableLength === 7, 'default UTF-8 bytes apply backpressure');
+source.push(null);
+const chunks = [];
+for await (const chunk of source) chunks.push(chunk);
+check(chunks.every(chunk => Buffer.isBuffer(chunk)), 'byte-mode iteration never exposes undecoded producer strings');
+check(Buffer.concat(chunks).toString('hex') === '00ff010203c3a9', 'mixed producer encodings preserve exact bytes');
+
+const decoded = new Readable({ encoding: 'utf8' });
+decoded.push('e2', 'hex');
+check(decoded.readableLength === 0, 'incomplete encoded text stays in the decoder');
+decoded.push('gqw=', 'base64');
+decoded.push(null);
+check(decoded.read() === '€', 'producer encodings feed the same incremental consumer decoder');
+
+const rendered = new Readable({ encoding: 'hex' });
+rendered.push('é'); rendered.push(null);
+check(rendered.read() === 'c3a9', 'consumer encoding never changes the default producer encoding');
+const defaulted = new Readable({ defaultEncoding: 'hex' });
+defaulted.push('e282ac'); defaulted.push(null);
+check(defaulted.read().toString('hex') === 'e282ac', 'configured producer default applies to push');
+const verbatim = new Readable({ encoding: 'utf8' });
+const loneSurrogate = String.fromCharCode(0xd800);
+verbatim.push(loneSurrogate, 'utf8'); verbatim.push(null);
+check(verbatim.read() === loneSurrogate, 'matching text encodings preserve existing string data');
+
+const input = new Readable({ defaultEncoding: 'base64' });
+const through = new PassThrough();
+const received = [];
+const sink = new Writable({ write(chunk, encoding, done) { received.push(chunk); done(); } });
+const copied = promises.pipeline(input, through, sink);
+input.push('AP8='); input.push('80', 'hex'); input.push(null);
+await success(copied, 'encoded producer pipeline');
+check(Buffer.concat(received).toString('hex') === '00ff80', 'pipe and transform sinks receive decoded binary payload');
+return checks;
+",
+            11,
+        );
+    }
+
+    #[test]
+    fn pijs_readable_push_rejects_invalid_encodings_before_admitting_bytes() {
+        assert_web_stream_fixture(
+            r"
+const { Readable } = await import('node:stream');
+const source = new Readable({ autoDestroy: false });
+source.push(Buffer.from([0, 255]));
+for (const value of ['e282ac', '']) {
+    let error;
+    try { source.push(value, 'unsupported-encoding'); } catch (caught) { error = caught; }
+    check(error instanceof TypeError && error.code === 'ERR_UNKNOWN_ENCODING', 'invalid string encoding fails before admission');
+    check(source.readableLength === 2 && !source.destroyed, 'invalid string input preserves queued bytes and lifecycle');
+}
+let invalidDefault;
+try { new Readable({ defaultEncoding: 'unsupported-encoding' }); } catch (error) { invalidDefault = error; }
+check(invalidDefault?.code === 'ERR_UNKNOWN_ENCODING', 'invalid producer default fails at construction');
+source.push(Buffer.from([1]), 'unsupported-encoding');
+source.push('02', 'hex'); source.push(null);
+check(source.read().toString('hex') === '00ff0102', 'byte chunks ignore encoding and valid pushes survive rejected input');
+
+const objects = new Readable({ objectMode: true });
+const token = { value: '00ff' };
+objects.push(token, 'unsupported-encoding');
+objects.push('00ff', 'unsupported-encoding'); objects.push(null);
+check(objects.read() === token && objects.read() === '00ff', 'object mode preserves identities and strings without interpreting encoding');
+return checks;
+",
+            7,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_constructor_signals_fence_aborted_work_and_own_cleanup() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, Duplex, Transform, PassThrough } = await import('node:stream');
+for (const Constructor of [Readable, Writable, Duplex, Transform, PassThrough]) {
+    const controller = new AbortController();
+    const reason = new Error('cancel before ' + Constructor.name);
+    controller.abort(reason);
+    let reads = 0, writes = 0, destroys = 0, release;
+    const callbacks = [], errors = [];
+    const stream = new Constructor({ signal: controller.signal,
+        read() { reads++; this.push('unwanted'); },
+        write(chunk, encoding, callback) { writes++; callback(); },
+        transform(chunk, encoding, callback) { writes++; callback(null, chunk); },
+        destroy(error, callback) { destroys++; release = callback; },
+    });
+    stream.on('error', error => errors.push(error));
+    const closed = new Promise(resolve => stream.once('close', resolve));
+    check(stream.destroyed && stream.errored?.code === 'ABORT_ERR' && stream.errored.cause === reason,
+        'already-aborted constructor refuses work immediately: ' + Constructor.name);
+    stream.resume?.();
+    if (typeof stream.write === 'function') stream.write('unwanted', error => callbacks.push(error));
+    if (typeof stream.push === 'function') check(!stream.push('late'), 'cancelled readable refuses queued bytes: ' + Constructor.name);
+    await tick();
+    check(reads === 0 && writes === 0 && destroys === 1 && !stream.closed,
+        'no producer runs and asynchronous cleanup remains owned: ' + Constructor.name);
+    stream.destroy(new Error('duplicate cancellation'));
+    release(null); release(new Error('duplicate cleanup'));
+    await success(closed, 'already-aborted stream cleanup');
+    check(stream.closed && errors.length === 1 && errors[0] === stream.errored && destroys === 1,
+        'cancelled construction emits one terminal error and close: ' + Constructor.name);
+    check(callbacks.every(error => error === stream.errored) &&
+        (typeof stream.write !== 'function' || callbacks.length === 1),
+        'refused writes retain the cancellation reason: ' + Constructor.name);
+}
+return checks;
+",
+            24,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_signals_cancel_live_queues_and_release_listeners() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, Duplex, Transform } = await import('node:stream');
+const tracked = () => {
+    const controller = new AbortController();
+    const listeners = new Set();
+    const signal = controller.signal;
+    const add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal);
+    signal.addEventListener = (event, listener, options) => {
+        if (event === 'abort') listeners.add(listener);
+        return add(event, listener, options);
+    };
+    signal.removeEventListener = (event, listener, options) => {
+        if (event === 'abort') listeners.delete(listener);
+        return remove(event, listener, options);
+    };
+    return { controller, signal, listeners };
+};
+const live = tracked();
+let writes = 0, destroys = 0, releaseWrite, releaseDestroy;
+const callbacks = [], errors = [];
+const sink = new Writable({ signal: live.signal, highWaterMark: 1,
+    write(chunk, encoding, callback) { writes++; releaseWrite = callback; },
+    destroy(error, callback) { destroys++; releaseDestroy = callback; },
+});
+sink.on('error', error => errors.push(error));
+const closed = new Promise(resolve => sink.once('close', resolve));
+check(live.listeners.size === 1, 'one signal listener owns the stream');
+sink.write('first', error => callbacks.push(error));
+sink.write('queued', error => callbacks.push(error));
+sink.end(error => callbacks.push(error));
+live.signal.dispatchEvent(new Event('abort'));
+check(!sink.destroyed && live.listeners.size === 1, 'synthetic events cannot cancel or disarm real cancellation');
+const reason = new Error('stop queued writes');
+live.controller.abort(reason);
+check(sink.destroyed && writes === 1 && destroys === 1 && sink.writableLength === 0 && live.listeners.size === 0,
+    'real abort cancels active and queued writes and releases its listener');
+check(callbacks.length === 3 && callbacks.every(error => error?.code === 'ABORT_ERR' && error.cause === reason),
+    'write and end callbacks share the accepted abort failure');
+releaseWrite(null); releaseWrite(new Error('late producer failure'));
+releaseDestroy(null);
+await success(closed, 'live aborted writer cleanup');
+check(errors.length === 1 && callbacks.length === 3 && destroys === 1, 'late completion cannot revive or double-settle cancelled writes');
+
+const half = tracked();
+const duplex = new Duplex({ signal: half.signal, autoDestroy: false,
+    read() { this.push(null); }, write(chunk, encoding, callback) { callback(); },
+});
+check(half.listeners.size === 1, 'Duplex does not register separate readable and writable listeners');
+duplex.resume();
+await tick();
+check(duplex.readableEnded && !duplex.writableFinished && half.listeners.size === 1,
+    'read EOF retains cancellation of an unfinished writable side');
+duplex.end(); await tick();
+check(duplex.writableFinished && !duplex.destroyed && half.listeners.size === 0,
+    'normal completion releases listeners even when autoDestroy is false');
+half.controller.abort(new Error('too late'));
+check(!duplex.destroyed && !duplex.errored, 'late cancellation cannot poison a completed stream');
+
+for (const readable of [false, true]) {
+    const completion = tracked();
+    const stream = readable ? new Readable({ signal: completion.signal, autoDestroy: false, read() { this.push(null); } })
+        : new Writable({ signal: completion.signal, autoDestroy: false });
+    stream.on(readable ? 'end' : 'finish', () => completion.controller.abort());
+    if (readable) stream.resume(); else stream.end();
+    await tick();
+    check(!stream.destroyed && !stream.errored && completion.listeners.size === 0,
+        'completion event may retire its cancellation scope without changing success: ' + readable);
+}
+const halfAbort = tracked();
+const unfinished = new Duplex({ signal: halfAbort.signal, autoDestroy: false, read() { this.push(null); } });
+unfinished.on('error', () => {});
+unfinished.on('end', () => halfAbort.controller.abort()); unfinished.resume(); await tick();
+check(unfinished.errored?.code === 'ABORT_ERR', 'read completion still permits cancellation of an unfinished Duplex write side');
+const callbackAbort = tracked();
+const inCallback = new Writable({ signal: callbackAbort.signal, autoDestroy: false });
+inCallback.on('error', () => {}); inCallback.end(() => callbackAbort.controller.abort()); await tick();
+check(inCallback.errored?.code === 'ABORT_ERR', 'end callbacks still own cancellation before finish notification');
+
+const failed = tracked();
+const origin = new Error('producer failed first');
+const source = new Readable({ signal: failed.signal, read() { throw origin; } });
+source.on('error', () => {}); source.resume(); await tick();
+failed.controller.abort(new Error('later abort'));
+check(source.errored === origin && failed.listeners.size === 0, 'source failures retain precedence and release cancellation ownership');
+
+for (const Constructor of [Readable, Writable, Duplex, Transform]) {
+    const invalid = tracked();
+    let error;
+    try { new Constructor({ signal: invalid.signal, highWaterMark: -1 }); } catch (caught) { error = caught; }
+    check(error instanceof RangeError && invalid.listeners.size === 0, 'invalid queue options acquire no signal listener: ' + Constructor.name);
+    let invalidSignal;
+    try { new Constructor({ signal: {} }); } catch (caught) { invalidSignal = caught; }
+    check(invalidSignal instanceof TypeError, 'invalid cancellation options fail at construction: ' + Constructor.name);
+    const optional = new Constructor({ signal: null });
+    check(!optional.destroyed, 'null means no optional cancellation signal: ' + Constructor.name);
+    optional.destroy();
+}
+return checks;
+",
+            26,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_constructor_abort_reaches_iterable_and_web_cleanup_owners() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable } = await import('node:stream');
+const controller = new AbortController();
+const reason = new Error('cancel adapter construction');
+controller.abort(reason);
+let next = 0, returned = 0;
+const iteratorRelease = defer();
+const iterable = Readable.from({
+    [Symbol.asyncIterator]() { return this; },
+    next() { next++; return Promise.resolve(next === 1 ? { done: false, value: 'unwanted' } : { done: true }); },
+    return() { returned++; return iteratorRelease.promise; },
+}, { signal: controller.signal });
+iterable.on('error', () => {});
+const iterableClosed = new Promise(resolve => iterable.once('close', resolve));
+iterable.resume(); await tick();
+check(next === 0 && returned === 1 && iterable.destroyed && !iterable.closed,
+    'constructor cancellation reaches the installed iterator cleanup without pulling values');
+iteratorRelease.resolve({ done: true });
+await success(iterableClosed, 'cancelled iterator cleanup');
+check(iterable.errored?.cause === reason && returned === 1, 'iterator cleanup settles under the original cancellation');
+
+for (const writable of [false, true]) {
+    let reads = 0, writes = 0, cancels = 0;
+    const cleanup = defer();
+    const web = writable ? new WritableStream({
+        write() { writes++; }, abort() { cancels++; return cleanup.promise; },
+    }) : new ReadableStream({
+        pull() { reads++; }, cancel() { cancels++; return cleanup.promise; },
+    }, { highWaterMark: 0 });
+    const stream = writable ? Writable.fromWeb(web, { signal: controller.signal })
+        : Readable.fromWeb(web, { signal: controller.signal });
+    stream.on('error', () => {});
+    const closed = new Promise(resolve => stream.once('close', resolve));
+    stream.resume?.(); await tick();
+    check(reads === 0 && writes === 0 && cancels === 1 && !stream.closed && web.locked,
+        'cancelled Web adapter retains its cleanup and lock: ' + writable);
+    cleanup.resolve();
+    await success(closed, 'cancelled Web adapter cleanup');
+    check(!web.locked && stream.errored?.cause === reason && cancels === 1,
+        'Web adapter releases its lock exactly once after cancellation: ' + writable);
+}
+for (const writable of [false, true]) for (const aborted of [false, true]) {
+    const denied = new AbortController();
+    if (aborted) denied.abort(reason);
+    const listeners = new Set();
+    const add = denied.signal.addEventListener.bind(denied.signal);
+    const remove = denied.signal.removeEventListener.bind(denied.signal);
+    denied.signal.addEventListener = (type, listener, options) => {
+        if (type === 'abort') listeners.add(listener);
+        return add(type, listener, options);
+    };
+    denied.signal.removeEventListener = (type, listener, options) => {
+        if (type === 'abort') listeners.delete(listener);
+        return remove(type, listener, options);
+    };
+    let cancellations = 0;
+    const locked = writable ? new WritableStream({ abort() { cancellations++; } })
+        : new ReadableStream({ cancel() { cancellations++; } }, { highWaterMark: 0 });
+    const owner = writable ? locked.getWriter() : locked.getReader();
+    let error;
+    try { (writable ? Writable : Readable).fromWeb(locked, { signal: denied.signal }); }
+    catch (caught) { error = caught; }
+    check(error?.name === 'TypeError' && listeners.size === 0, 'failed adapter acquisition owns no signal listener');
+    denied.abort(reason); await tick();
+    check(locked.locked && cancellations === 0 && listeners.size === 0, 'failed adapter cannot cancel the existing Web owner later');
+    owner.releaseLock();
+}
+let acquired = 0, invalid;
+try { Readable.from({ [Symbol.iterator]() { acquired++; return { next() { return { done: true }; } }; } }, { signal: {} }); }
+catch (error) { invalid = error; }
+check(invalid instanceof TypeError && acquired === 0, 'invalid cancellation options never acquire an iterable resource');
+return checks;
+",
+            15,
+        );
+    }
+
+    #[test]
     fn pijs_readable_decoding_preserves_split_bytes_across_all_sources() {
         futures::executor::block_on(async {
             let clock = Arc::new(DeterministicClock::new(0));
@@ -53405,6 +53789,182 @@ return checks;
     }
 
     #[test]
+    fn pijs_fs_stream_signals_prevent_aborted_path_mutation() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const kept = '/tmp/pre-aborted-stream-existing';
+fs.writeFileSync(kept, 'keep this');
+for (const writable of [false, true]) {
+    const create = writable ? fs.createWriteStream : fs.createReadStream;
+    for (const signal of [false, {}, 7]) {
+        let error;
+        try { create(kept, { signal }); } catch (caught) { error = caught; }
+        check(error instanceof TypeError, 'invalid file stream signal is rejected before mutation: ' + writable);
+        check(fs.readFileSync(kept, 'utf8') === 'keep this', 'invalid signal does not truncate an existing file: ' + writable);
+    }
+    const fd = fs.openSync(kept, 'r+');
+    let error;
+    try { create(null, { fd, signal: {} }); } catch (caught) { error = caught; }
+    check(error instanceof TypeError && fs.fstatSync(fd).size === 9,
+        'invalid cancellation options never take a supplied descriptor: ' + writable);
+    fs.closeSync(fd);
+
+    const controller = new AbortController();
+    const reason = new Error('cancel before constructing file transfer');
+    controller.abort(reason);
+    const stream = create(kept, { signal: controller.signal });
+    check(stream.destroyed, 'pre-aborted file stream rejects work immediately: ' + writable);
+    const errors = [], callbacks = [];
+    let closed = 0, data = 0;
+    stream.on('error', error => errors.push(error));
+    stream.on('close', () => closed++);
+    if (writable) {
+        stream.write('must not replace', error => callbacks.push(error));
+        stream.end(error => callbacks.push(error));
+    } else {
+        stream.on('data', () => data++);
+        stream.resume();
+    }
+    await tick();
+    check(errors.length === 1 && errors[0].name === 'AbortError' && errors[0].code === 'ABORT_ERR'
+        && errors[0].cause === reason && closed === 1,
+        'pre-aborted file stream reports one owned failure and close: ' + writable);
+    check(stream.fd === null && (writable ? stream.bytesWritten === 0 : stream.bytesRead === 0 && data === 0),
+        'pre-aborted pathname stream never opens or transfers bytes: ' + writable);
+    check(fs.readFileSync(kept, 'utf8') === 'keep this', 'pre-aborted stream preserves existing contents: ' + writable);
+    if (writable) check(callbacks.length === 2 && callbacks.every(error => error === errors[0]),
+        'pre-aborted writes and end observe the same cancellation');
+
+    const missing = '/tmp/pre-aborted-stream-missing-' + writable;
+    const unopened = create(missing, { signal: controller.signal });
+    unopened.on('error', () => {});
+    if (writable) unopened.end('unwanted'); else unopened.resume();
+    await tick();
+    check(!fs.existsSync(missing), 'pre-aborted pathname cannot create a missing file: ' + writable);
+    check(unopened.closed && unopened.errored?.cause === reason && unopened.fd === null,
+        'pre-aborted missing path settles as cancellation without opening: ' + writable);
+}
+const normal = fs.createWriteStream('/tmp/nullable-file-signal', { signal: null });
+normal.end('ok'); await tick();
+check(normal.writableFinished && fs.readFileSync('/tmp/nullable-file-signal', 'utf8') === 'ok',
+    'optional null signal preserves ordinary file output');
+return checks;
+",
+            28,
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pijs_fs_stream_signals_own_pending_work_and_file_handle_cleanup() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const tracked = () => {
+    const controller = new AbortController();
+    const signal = controller.signal, listeners = new Set();
+    const add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal);
+    signal.addEventListener = (event, listener, options) => {
+        if (event === 'abort') listeners.add(listener);
+        return add(event, listener, options);
+    };
+    signal.removeEventListener = (event, listener, options) => {
+        if (event === 'abort') listeners.delete(listener);
+        return remove(event, listener, options);
+    };
+    return { controller, signal, listeners };
+};
+const released = fd => {
+    try { fs.fstatSync(fd); return false; } catch (error) { return String(error).includes('EBADF'); }
+};
+for (const autoClose of [false, true]) {
+    const state = tracked();
+    const path = '/tmp/cancel-corked-file-' + autoClose;
+    const stream = fs.createWriteStream(path, { signal: state.signal, autoClose });
+    const fd = stream.fd, callbacks = [], errors = [];
+    let closes = 0;
+    stream.on('error', error => errors.push(error));
+    stream.on('close', () => closes++);
+    stream.cork();
+    stream.write('first', error => callbacks.push(error));
+    stream.write('second', error => callbacks.push(error));
+    check(state.listeners.size === 1 && stream.writableLength === 11,
+        'file writer owns one signal subscription while writes are held: ' + autoClose);
+    const reason = new Error('cancel held file writes');
+    state.controller.abort(reason);
+    stream.end(error => callbacks.push(error));
+    await tick();
+    check(stream.destroyed && stream.closed && errors.length === 1 && closes === 1 && state.listeners.size === 0,
+        'writer abort retires stream and cancellation listener once: ' + autoClose);
+    check(callbacks.length === 3 && callbacks.every(error => error === errors[0]) && errors[0].cause === reason,
+        'every queued write and end gets the accepted abort failure: ' + autoClose);
+    check(fs.readFileSync(path, 'utf8') === '' && stream.bytesWritten === 0,
+        'aborting corked writes cannot publish buffered content: ' + autoClose);
+    check(autoClose ? released(fd) : !released(fd) && fs.writeSync(fd, 'caller') === 6,
+        'write cancellation respects caller-retained descriptor policy: ' + autoClose);
+    if (!autoClose) fs.closeSync(fd);
+
+    fs.writeFileSync('/tmp/abort-readable-input', 'abcdefgh');
+    const readState = tracked();
+    const source = fs.createReadStream('/tmp/abort-readable-input', {
+        signal: readState.signal, autoClose, highWaterMark: 2,
+    });
+    const readErrors = [];
+    source.on('error', error => readErrors.push(error));
+    source.read(0); await tick();
+    const readFd = source.fd;
+    check(source.bytesRead === 2 && source.readableLength === 2 && readState.listeners.size === 1,
+        'read stream remains cancellable while paused with buffered data: ' + autoClose);
+    readState.controller.abort(reason); source.resume(); await tick();
+    check(source.closed && source.bytesRead === 2 && released(readFd) && readErrors.length === 1
+        && readErrors[0].cause === reason && readState.listeners.size === 0,
+        'explicit read cancellation closes the exact descriptor even with autoClose disabled: ' + autoClose);
+}
+for (const writable of [false, true]) for (const autoClose of [false, true]) {
+    const path = '/tmp/abort-file-handle-' + writable + '-' + autoClose;
+    fs.writeFileSync(path, 'original');
+    const handle = await fs.promises.open(path, 'r+');
+    const owned = handle.fd;
+    const other = fs.openSync(path, 'r');
+    const state = tracked(); state.controller.abort(new Error('cancel FileHandle stream'));
+    const stream = writable ? handle.createWriteStream({ signal: state.signal, autoClose, fd: other })
+        : handle.createReadStream({ signal: state.signal, autoClose, fd: other });
+    stream.on('error', () => {});
+    check(stream.destroyed, 'FileHandle stream inherits immediate cancellation: ' + writable + '/' + autoClose);
+    await tick();
+    const shouldRelease = !writable || autoClose;
+    check(released(owned) === shouldRelease && (handle.fd === -1) === shouldRelease
+        && fs.readFileSync(path, 'utf8') === 'original',
+        'pre-aborted FileHandle stream preserves bytes and follows owned cleanup policy: ' + writable + '/' + autoClose);
+    check(!released(other) && state.listeners.size === 0,
+        'overridden public fd cannot redirect FileHandle cleanup: ' + writable + '/' + autoClose);
+    if (!shouldRelease) await handle.close();
+    fs.closeSync(other);
+}
+for (const writable of [false, true]) {
+    const state = tracked();
+    const path = '/tmp/completed-file-signal-' + writable;
+    fs.writeFileSync(path, 'ok');
+    const stream = writable ? fs.createWriteStream(path, { signal: state.signal, autoClose: false })
+        : fs.createReadStream(path, { signal: state.signal, autoClose: false });
+    if (writable) { stream.end('done'); await tick(); }
+    else { for await (const chunk of stream) {} }
+    check(!stream.destroyed && state.listeners.size === 0,
+        'normal completion releases signal listener with caller-owned descriptor: ' + writable);
+    state.controller.abort(new Error('after successful transfer'));
+    check(!stream.destroyed && !stream.errored, 'late abort cannot poison completed file stream: ' + writable);
+    const fd = stream.fd;
+    stream.destroy();
+    if (!released(fd)) fs.closeSync(fd);
+}
+return checks;
+",
+            30,
+        );
+    }
+
+    #[test]
     fn pijs_fs_read_stream_waits_for_demand_and_honors_byte_ranges() {
         futures::executor::block_on(async {
             let clock = Arc::new(DeterministicClock::new(0));
@@ -53506,6 +54066,7 @@ return checks;
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn pijs_fs_read_stream_preserves_descriptor_cursor_and_ownership() {
         futures::executor::block_on(async {
             let clock = Arc::new(DeterministicClock::new(0));
@@ -53570,6 +54131,34 @@ return checks;
                     await __pi_with_extension_async(__pi_test_secret, 'reader.b', async () => {
                         try { fs.createReadStream('/tmp/decoy', { fd }); }
                         catch (error) { result.foreignDenied = String(error).includes('host read denied'); }
+                        result.foreignSignalChecks = 0;
+                        for (const writable of [false, true]) for (const preAborted of [false, true]) {
+                            const controller = new AbortController();
+                            const signal = controller.signal, listeners = new Set();
+                            const add = signal.addEventListener.bind(signal), remove = signal.removeEventListener.bind(signal);
+                            signal.addEventListener = (event, listener, options) => {
+                                if (event === 'abort') listeners.add(listener);
+                                return add(event, listener, options);
+                            };
+                            signal.removeEventListener = (event, listener, options) => {
+                                if (event === 'abort') listeners.delete(listener);
+                                return remove(event, listener, options);
+                            };
+                            if (preAborted) controller.abort(new Error('before foreign stream'));
+                            let stream, denied = false;
+                            const errors = [];
+                            try {
+                                stream = writable ? fs.createWriteStream(null, { fd, signal })
+                                    : fs.createReadStream(null, { fd, signal });
+                                stream.on('error', error => errors.push(error));
+                            } catch (error) {
+                                denied = String(error).includes('host read denied');
+                            }
+                            controller.abort(new Error('after foreign stream'));
+                            for (let i = 0; i < 24; i++) await Promise.resolve();
+                            const settled = writable ? stream?.closed && stream.fd === null && errors.length === 1 : denied;
+                            if (settled && listeners.size === 0) result.foreignSignalChecks++;
+                        }
                     });
                     await __pi_with_extension_async(__pi_test_secret, 'reader.a', async () => {
                         result.afterForeign = nextByte(fd);
@@ -53608,6 +54197,7 @@ return checks;
             assert_eq!(result["earlyReturnClosed"], json!(true));
             assert_eq!(result["explicitlyReleased"], json!(true));
             assert_eq!(result["foreignDenied"], json!(true));
+            assert_eq!(result["foreignSignalChecks"], json!(4));
             assert_eq!(result["afterForeign"], json!("h"));
             assert_eq!(result["cancelledBeforeRead"], json!(true));
             assert_eq!(result["readError"], json!(true));

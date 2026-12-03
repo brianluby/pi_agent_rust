@@ -5500,6 +5500,8 @@ pub(crate) async fn create_agent_session_deferred_mcp(
     // Permission prompts belong to the host, not to the model-facing ask
     // capability. Every registry owns one picker even when "ask" is disabled.
     let host_ask = tools.host_ask_tool();
+    let mut agent = Agent::new(provider, tools, agent_config);
+    agent.restore_session_plan_restrictions(&session)?;
     let session_arc = Arc::new(asupersync::sync::Mutex::new(session));
 
     let compaction_settings = options.compaction_settings.clone().unwrap_or_else(|| {
@@ -5507,7 +5509,7 @@ pub(crate) async fn create_agent_session_deferred_mcp(
     });
 
     let mut agent_session = AgentSession::new(
-        Agent::new(provider, tools, agent_config),
+        agent,
         Arc::clone(&session_arc),
         !cli.no_session,
         compaction_settings,
@@ -5695,6 +5697,10 @@ pub(crate) async fn create_agent_session_deferred_mcp(
             .lock(cx.cx())
             .await
             .map_err(|e| Error::session(e.to_string()))?;
+        // A recovered planning gate also needs its session-owned submission
+        // tool. Bind after extension publication so a foreign helper cannot
+        // replace the native manual-review and checkpoint contract.
+        crate::plan::bind_recovered_plan_submission(&mut agent_session, &guard);
         guard.to_messages_for_current_path()
     };
     if !history.is_empty() {
@@ -6753,9 +6759,9 @@ printf '{"type":"response","id":"rpc-5","command":"probe","success":true,"data":
                     panic!("a waiting root change must not hold Session-action authority");
                 };
                 assert_eq!(workspace.additional_roots(), before_roots);
-                assert!(
-                    SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap()
-                        == before_session
+                assert_eq!(
+                    SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+                    before_session
                 );
                 drop(change);
                 drop(action_permit);
@@ -7656,7 +7662,10 @@ printf '{"type":"response","id":"rpc-5","command":"probe","success":true,"data":
             );
             {
                 let mut guard = store.try_lock().expect("live session");
-                assert!(SessionEditSnapshot::capture(&guard).unwrap() == before_session);
+                assert_eq!(
+                    SessionEditSnapshot::capture(&guard).unwrap(),
+                    before_session
+                );
                 guard.path = Some(original_path.clone());
             }
             let calls_before = requests.lock().unwrap().len();
@@ -7834,8 +7843,9 @@ printf '{"type":"response","id":"rpc-5","command":"probe","success":true,"data":
             serde_json::to_value(handle.session.agent.messages()).unwrap(),
             before_agent
         );
-        assert!(
-            SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap() == before_session
+        assert_eq!(
+            SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+            before_session
         );
         assert_eq!(std::fs::read(&path).unwrap(), before_file);
         assert!(handle.session.ensure_provider_reentry_allowed().is_ok());
@@ -8179,8 +8189,9 @@ printf '{"type":"response","id":"rpc-5","command":"probe","success":true,"data":
                 checkpoint_context_value(handle.session.agent.messages()),
                 before_agent
             );
-            assert!(
-                SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap() == before_session
+            assert_eq!(
+                SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+                before_session
             );
             assert!(handle.session.ensure_provider_reentry_allowed().is_ok());
         }
@@ -8288,8 +8299,9 @@ printf '{"type":"response","id":"rpc-5","command":"probe","success":true,"data":
             serde_json::to_value(handle.session.agent.messages()).unwrap(),
             before_agent
         );
-        assert!(
-            SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap() == before_session
+        assert_eq!(
+            SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+            before_session
         );
         assert_eq!(std::fs::read(&path).unwrap(), before_file);
         handle
@@ -11577,8 +11589,9 @@ printf sdk-owned-command-key
                     calls.load(Ordering::SeqCst),
                     usize::from(phase == "summary")
                 );
-                assert!(
-                    SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap() == before
+                assert_eq!(
+                    SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+                    before
                 );
                 assert_eq!(
                     serde_json::to_value(handle.session.agent.messages()).unwrap(),
@@ -11633,7 +11646,7 @@ printf sdk-owned-command-key
                 );
                 assert_eq!(calls.load(Ordering::SeqCst), 1);
                 let live = SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap();
-                assert!(after_callback.lock().unwrap().as_ref() == Some(&live));
+                assert_eq!(after_callback.lock().unwrap().as_ref(), Some(&live));
                 assert_eq!(
                     serde_json::to_value(handle.session.agent.messages()).unwrap(),
                     before_agent
@@ -11655,7 +11668,10 @@ printf sdk-owned-command-key
                 handle.shake_with_abort(signal, |_| {}).await,
                 Err(Error::Aborted)
             ));
-            assert!(SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap() == before);
+            assert_eq!(
+                SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+                before
+            );
             let (_, signal) = AbortHandle::new();
             assert!(
                 handle
@@ -14715,6 +14731,416 @@ export default function init(pi) {
                 assert!(handle.shutdown_owned_resources().await.completed_cleanly());
             });
         }
+    }
+
+    #[test]
+    fn reopened_sessions_restore_selected_branch_plan_restrictions_without_approval() {
+        run_async(async {
+            for saved_mode in [
+                "planning",
+                "pending_approval",
+                "approved",
+                "rejected",
+                "off",
+            ] {
+                let tmp = tempdir().expect("session workspace");
+                let mut stored = Session::create_with_dir(Some(tmp.path().join("sessions")));
+                stored.header.cwd = tmp.path().display().to_string();
+                stored.header.provider = Some("openai".to_string());
+                stored.header.model_id = Some("gpt-4o".to_string());
+                let root = stored.append_custom_entry("root".to_string(), None);
+                let selected = stored.append_custom_entry(
+                    "plan_mode".to_string(),
+                    Some(serde_json::json!({"mode": saved_mode})),
+                );
+                assert!(stored.navigate_to(&root));
+                // A physically newer sibling must neither authorize the
+                // selected planning branch nor restrict a selected Off branch.
+                stored.append_custom_entry(
+                    "plan_mode".to_string(),
+                    Some(serde_json::json!({
+                        "mode": if saved_mode == "off" { "planning" } else { "off" }
+                    })),
+                );
+                assert!(stored.navigate_to(&selected));
+                stored.save().await.expect("save selected plan branch");
+                let path = stored.path.clone().expect("saved session path");
+                let mut options = hermetic_session_options(tmp.path());
+                options.no_session = false;
+                options.session_path = Some(path);
+                options.enabled_tools = Some(vec![
+                    "read".to_string(),
+                    "write".to_string(),
+                    "bash".to_string(),
+                ]);
+                let reopened = create_agent_session(options).await.expect("reopen session");
+                let state = reopened.session().agent.plan_state();
+                let restricted = saved_mode != "off";
+                assert_eq!(
+                    state.mode(),
+                    if restricted {
+                        crate::plan::PlanMode::Planning
+                    } else {
+                        crate::plan::PlanMode::Off
+                    },
+                    "saved {saved_mode} must preserve restrictions without restoring approval"
+                );
+                assert!(state.allows_effects(crate::tools::ToolEffects::read()));
+                assert_eq!(
+                    state.allows_effects(crate::tools::ToolEffects::write()),
+                    !restricted
+                );
+                assert_eq!(
+                    state.allows_effects(crate::tools::ToolEffects::process()),
+                    !restricted
+                );
+                assert!(state.plan().is_none());
+                assert!(state.approved_plan().is_none());
+                assert!(reopened.pending_plan_review().unwrap().is_none());
+                assert_eq!(
+                    reopened.has_tool("submit_plan"),
+                    restricted,
+                    "a recovered planning gate needs its native submission tool"
+                );
+                let restored_modes = reopened
+                    .with_session(|session| {
+                        session
+                            .entries
+                            .iter()
+                            .filter(|entry| {
+                                matches!(
+                                    entry,
+                                    crate::session::SessionEntry::Custom(custom)
+                                        if custom.custom_type == "plan_mode"
+                                )
+                            })
+                            .count()
+                    })
+                    .await
+                    .expect("read restored journal");
+                assert_eq!(
+                    restored_modes, 2,
+                    "startup must not author a new plan transition"
+                );
+                assert!(
+                    reopened
+                        .shutdown_owned_resources()
+                        .await
+                        .completed_cleanly()
+                );
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reopened_raw_plan_checkpoints_are_read_only_until_fresh_review() {
+        run_async(async {
+            for approved in [false, true] {
+                let tmp = tempdir().expect("session workspace");
+                let mut options = hermetic_session_options(tmp.path());
+                options.no_session = false;
+                options.session_dir = Some(tmp.path().join("sessions"));
+                let mut original = create_agent_session(options).await.expect("fresh session");
+                let state = original.session().agent.plan_state();
+                state.enter_planning();
+                assert!(state.submit_plan("A proposal requiring fresh review".to_string()));
+                if approved {
+                    assert!(
+                        state
+                            .approve_reviewed("A proposal requiring fresh review")
+                            .is_some()
+                    );
+                }
+                let owner = crate::agent_cx::AgentCx::for_request();
+                assert_eq!(
+                    original
+                        .checkpoint_plan(&owner)
+                        .await
+                        .expect("save raw checkpoint"),
+                    crate::plan::PlanPersistence::Saved
+                );
+                let path = original
+                    .with_session(|session| {
+                        assert!(!session.entries.iter().any(|entry| {
+                            matches!(
+                                entry,
+                                crate::session::SessionEntry::Custom(custom)
+                                    if custom.custom_type == "plan_mode"
+                            )
+                        }));
+                        session.path.clone().expect("saved path")
+                    })
+                    .await
+                    .expect("read saved path");
+                assert!(
+                    original
+                        .shutdown_owned_resources()
+                        .await
+                        .completed_cleanly()
+                );
+                let mut options = hermetic_session_options(tmp.path());
+                options.no_session = false;
+                options.session_path = Some(path);
+                let mut reopened = create_agent_session(options)
+                    .await
+                    .expect("reopen raw checkpoint");
+                let restored = reopened.session().agent.plan_state();
+                assert_eq!(restored.mode(), crate::plan::PlanMode::Planning);
+                assert!(!restored.allows_effects(crate::tools::ToolEffects::write()));
+                assert!(!restored.allows_effects(crate::tools::ToolEffects::process()));
+                assert!(restored.pending_review().is_none());
+                assert!(restored.plan().is_none());
+                assert!(restored.take_previous_model().is_none());
+                let installed = reopened.session().agent.shared_tools().snapshot();
+                let submit = installed
+                    .get("submit_plan")
+                    .expect("recovered native submission");
+                let output = submit
+                    .execute(
+                        "recovered-proposal",
+                        serde_json::json!({"plan": "A new proposal after reopening"}),
+                        None,
+                    )
+                    .await
+                    .expect("submit through the recovered registry");
+                assert!(!output.is_error);
+                assert_eq!(output.details.unwrap()["checkpointPersistence"], "saved");
+                drop(installed);
+                let review = reopened.pending_plan_review().unwrap().unwrap();
+                assert_eq!(review.text(), "A new proposal after reopening");
+                assert_eq!(restored.mode(), crate::plan::PlanMode::PendingApproval);
+                assert!(!restored.allows_effects(crate::tools::ToolEffects::write()));
+                assert!(
+                    reopened
+                        .session()
+                        .agent
+                        .system_prompt()
+                        .is_none_or(|prompt| !prompt.contains("A new proposal after reopening"))
+                );
+                let approved = reopened.approve_plan_review(&owner, &review).await.unwrap();
+                assert_eq!(approved.persistence, crate::plan::PlanPersistence::Saved);
+                assert!(restored.allows_effects(crate::tools::ToolEffects::write()));
+                assert!(
+                    reopened
+                        .session()
+                        .agent
+                        .system_prompt()
+                        .unwrap()
+                        .contains("A new proposal after reopening")
+                );
+                assert!(
+                    reopened
+                        .shutdown_owned_resources()
+                        .await
+                        .completed_cleanly()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn startup_declines_invalid_plan_checkpoint_instead_of_opening_unrestricted() {
+        run_async(async {
+            let tmp = tempdir().expect("session workspace");
+            let mut stored = Session::create_with_dir(Some(tmp.path().join("sessions")));
+            stored.header.cwd = tmp.path().display().to_string();
+            stored.append_custom_entry(
+                "plan_checkpoint".to_string(),
+                Some(serde_json::json!({"schema": "unsupported-checkpoint"})),
+            );
+            stored
+                .save()
+                .await
+                .expect("save malformed checkpoint fixture");
+            let mut options = hermetic_session_options(tmp.path());
+            options.no_session = false;
+            options.session_path = stored.path.clone();
+            let result = create_agent_session(options).await;
+            let Err(error) = result else {
+                panic!("invalid checkpoint must prevent unrestricted startup");
+            };
+            assert!(error.to_string().contains("[PLAN_CHECKPOINT_INVALID]"));
+        });
+    }
+
+    async fn checkpoint_only_branch_handle(
+        directory: &Path,
+        malformed: bool,
+    ) -> (AgentSessionHandle, String, String, PathBuf) {
+        let mut stored = Session::create_with_dir(Some(directory.join("sessions")));
+        stored.header.cwd = directory.display().to_string();
+        let root = stored.append_custom_entry("root".to_string(), None);
+        let session_id = stored.header.id.clone();
+        let planning = stored.append_custom_entry(
+            "plan_checkpoint".to_string(),
+            Some(serde_json::json!({
+                "schema": if malformed { "invalid" } else { "pi.plan.checkpoint.v1" },
+                "sessionId": session_id,
+                "mode": "approved",
+                "plan": "Historical branch proposal requiring fresh review"
+            })),
+        );
+        assert!(stored.navigate_to(&root));
+        let unrestricted = stored.append_custom_entry(
+            "plan_mode".to_string(),
+            Some(serde_json::json!({"mode": "off"})),
+        );
+        stored.save().await.expect("save sibling branches");
+        let path = stored.path.clone().expect("saved branches");
+        let mut options = hermetic_session_options(directory);
+        options.no_session = false;
+        options.session_path = Some(path.clone());
+        options.enabled_tools = Some(vec!["read".to_string(), "write".to_string()]);
+        let handle = create_agent_session(options)
+            .await
+            .expect("open the Off branch");
+        assert!(!handle.has_tool("submit_plan"));
+        (handle, planning, unrestricted, path)
+    }
+
+    #[test]
+    fn branch_switch_binds_checkpoint_only_planning_for_fresh_submission() {
+        run_async(async {
+            let dir = tempdir().unwrap();
+            let (mut handle, planning, unrestricted, path) =
+                checkpoint_only_branch_handle(dir.path(), false).await;
+            handle.switch_to_entry(&planning).await.unwrap();
+            let state = handle.session().agent.plan_state();
+            assert_eq!(state.mode(), crate::plan::PlanMode::Planning);
+            assert!(state.plan().is_none());
+            assert!(!state.allows_effects(crate::tools::ToolEffects::write()));
+            let saved = Session::open(path.to_str().unwrap()).await.unwrap();
+            assert_eq!(saved.leaf_id(), Some(planning.as_str()));
+            let registry = handle.session().agent.shared_tools().snapshot();
+            let output = registry
+                .get("submit_plan")
+                .expect("selected branch's native submission")
+                .execute(
+                    "branch-proposal",
+                    serde_json::json!({"plan": "Fresh proposal on the selected branch"}),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(!output.is_error);
+            assert_eq!(output.details.unwrap()["checkpointPersistence"], "saved");
+            drop(registry);
+            let review = handle.pending_plan_review().unwrap().unwrap();
+            assert_eq!(review.text(), "Fresh proposal on the selected branch");
+            assert_eq!(state.mode(), crate::plan::PlanMode::PendingApproval);
+            handle.switch_to_entry(&unrestricted).await.unwrap();
+            assert_eq!(state.mode(), crate::plan::PlanMode::Off);
+            assert!(handle.pending_plan_review().unwrap().is_none());
+            let owner = crate::agent_cx::AgentCx::for_request();
+            assert!(handle.approve_plan_review(&owner, &review).await.is_err());
+            handle.switch_to_entry(&planning).await.unwrap();
+            assert_eq!(state.mode(), crate::plan::PlanMode::Planning);
+            assert!(
+                state.plan().is_none(),
+                "a sibling proposal cannot be restored"
+            );
+            assert!(handle.shutdown_owned_resources().await.completed_cleanly());
+        });
+    }
+
+    #[test]
+    fn malformed_branch_checkpoint_preserves_current_review_approval_and_disk() {
+        run_async(async {
+            for approve in [false, true] {
+                let dir = tempdir().unwrap();
+                let (mut handle, malformed, _, path) =
+                    checkpoint_only_branch_handle(dir.path(), true).await;
+                let owner = crate::agent_cx::AgentCx::for_request();
+                let _ = handle.enter_plan_mode(&owner).await.unwrap();
+                let registry = handle.session().agent.shared_tools().snapshot();
+                let output = registry
+                    .get("submit_plan")
+                    .unwrap()
+                    .execute(
+                        "current-proposal",
+                        serde_json::json!({"plan": "Keep this current proposal and its approval"}),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                assert!(!output.is_error);
+                drop(registry);
+                let review = handle.pending_plan_review().unwrap().unwrap();
+                if approve {
+                    let _ = handle.approve_plan_review(&owner, &review).await.unwrap();
+                }
+                let state = handle.session().agent.plan_state();
+                let before_mode = state.mode();
+                let before_prompt = handle.session().agent.system_prompt().map(str::to_string);
+                let store = handle.session_store();
+                let before = SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap();
+                let disk = std::fs::read(&path).unwrap();
+                let error = handle.switch_to_entry(&malformed).await.unwrap_err();
+                assert!(error.to_string().contains("[PLAN_CHECKPOINT_INVALID]"));
+                assert_eq!(state.mode(), before_mode);
+                assert_eq!(
+                    handle.session().agent.system_prompt(),
+                    before_prompt.as_deref()
+                );
+                assert_eq!(
+                    SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+                    before
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), disk);
+                assert!(handle.session().ensure_provider_reentry_allowed().is_ok());
+                if !approve {
+                    assert!(
+                        review.same_submission(&handle.pending_plan_review().unwrap().unwrap())
+                    );
+                }
+                assert!(handle.shutdown_owned_resources().await.completed_cleanly());
+            }
+        });
+    }
+
+    #[test]
+    fn failed_branch_save_does_not_install_recovered_plan_state_or_tool() {
+        run_async(async {
+            let dir = tempdir().unwrap();
+            let (mut handle, planning, unrestricted, path) =
+                checkpoint_only_branch_handle(dir.path(), false).await;
+            let disk = std::fs::read(&path).unwrap();
+            let blocked = dir.path().join("not-a-session-file");
+            std::fs::create_dir(&blocked).unwrap();
+            let store = handle.session_store();
+            let (before_leaf, before) = {
+                let mut live = store.try_lock().unwrap();
+                let before_leaf = live.leaf_id().map(str::to_string);
+                assert_ne!(before_leaf.as_deref(), Some(planning.as_str()));
+                assert!(
+                    live.entries_for_current_path()
+                        .iter()
+                        .any(|entry| entry.base().id.as_deref() == Some(unrestricted.as_str()))
+                );
+                live.path = Some(blocked);
+                let before = SessionEditSnapshot::capture(&live).unwrap();
+                (before_leaf, before)
+            };
+            assert!(
+                handle
+                    .switch_to_entry(&planning)
+                    .await
+                    .is_err_and(|error| error.is_session_persistence())
+            );
+            assert_eq!(
+                handle.session().agent.plan_state().mode(),
+                crate::plan::PlanMode::Off
+            );
+            assert!(!handle.has_tool("submit_plan"));
+            assert_eq!(store.try_lock().unwrap().leaf_id(), before_leaf.as_deref());
+            assert_eq!(
+                SessionEditSnapshot::capture(&store.try_lock().unwrap()).unwrap(),
+                before
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), disk);
+            assert!(handle.session().ensure_provider_reentry_allowed().is_err());
+        });
     }
 
     #[test]
