@@ -11340,7 +11340,7 @@ export class SSEClientTransport {
         "glob".to_string(),
         compressed_js_literal!(
             r#"
-import "node:fs";
+import { lstatSync, __pi_read_watch_directory } from "node:fs";
 
 function __pi_glob_vfs() {
   return globalThis.__pi_vfs_api || null;
@@ -11406,10 +11406,42 @@ function __pi_make_relative(base, full) {
   return full;
 }
 
+function __pi_glob_limit(path) {
+  const error = new Error("glob traversal limit is 16384 entries, 4096 entries per directory, 64 directory levels and 256 patterns");
+  error.code = "ERR_FS_GLOB_LIMIT";
+  error.path = path;
+  return error;
+}
+
+function __pi_glob_absent(error) {
+  return error?.code === "ENOENT" || error?.code === "ENOTDIR" ||
+    (error?.code === undefined && /^(?:ENOENT|ENOTDIR):/.test(error?.message ?? ""));
+}
+
+function __pi_glob_stat(path) {
+  try { return lstatSync(path); }
+  catch (error) {
+    if (__pi_glob_absent(error)) return null;
+    throw error;
+  }
+}
+
+function __pi_glob_scan(path) {
+  try { return __pi_read_watch_directory(path); }
+  catch (error) {
+    if (__pi_glob_absent(error)) return [];
+    if (error?.code === "ERR_FS_WATCHER_LIMIT") throw __pi_glob_limit(path);
+    throw error;
+  }
+}
+
+function __pi_glob_identity(stat) {
+  return stat && Number.isSafeInteger(stat.ino) && stat.ino > 0
+    ? String(stat.dev) + ":" + String(stat.ino) : null;
+}
+
 function __pi_collect(patterns, opts) {
   const vfs = __pi_glob_vfs();
-  if (!vfs || typeof vfs.listVisiblePaths !== "function") return [];
-  const visible = vfs.listVisiblePaths();
   const cwd = opts && typeof opts.cwd === "string" ? opts.cwd : undefined;
   const absolute = !!(opts && opts.absolute);
   const nodir = !!(opts && opts.nodir);
@@ -11424,18 +11456,80 @@ function __pi_collect(patterns, opts) {
       : String(cwd ?? "/").replace(/\\/g, "/");
 
   const results = new Set();
-  for (const rawPattern of patterns) {
-    const normalized = __pi_normalize(rawPattern, cwd);
-    const regex = __pi_glob_regex(normalized);
-    for (const file of visible.files) {
-      if (regex.test(file)) results.add(file);
+  const directories = new Map();
+  const metadata = new Map();
+  const visited = new Set();
+  const account = path => {
+    visited.add(path);
+    if (visited.size > 16384) throw __pi_glob_limit(path);
+  };
+  const statFor = path => {
+    if (!metadata.has(path)) metadata.set(path, __pi_glob_stat(path));
+    return metadata.get(path);
+  };
+  const accept = (path, stat, regex) => {
+    if (stat && regex.test(path) && (stat.isFile() || (!nodir && (stat.isDirectory() || stat.isSymbolicLink())))) {
+      results.add(path);
     }
-    if (!nodir) {
-      for (const dir of visible.dirs) {
-        if (regex.test(dir)) results.add(dir);
+  };
+  const normalizedPatterns = Array.from(new Set(patterns.map(pattern => __pi_normalize(pattern, cwd))));
+  if (normalizedPatterns.length > 256) throw __pi_glob_limit(base);
+  for (const normalized of normalizedPatterns) {
+    const regex = __pi_glob_regex(normalized);
+    // A Windows verbatim namespace contains a literal question mark before
+    // the drive/share. It is not the first wildcard directory to enumerate.
+    const namespaceLength = normalized.startsWith("//?/") ? 4 : 0;
+    const wildcardOffset = normalized.slice(namespaceLength).search(/[*?]/);
+    if (wildcardOffset < 0) {
+      account(normalized);
+      accept(normalized, statFor(normalized), regex);
+      continue;
+    }
+    const wildcard = namespaceLength + wildcardOffset;
+    const separator = normalized.lastIndexOf("/", wildcard);
+    let root = normalized.slice(0, separator) || "/";
+    if (root.endsWith(":")) root += "/";
+    const components = normalized.slice(separator + 1).split("/");
+    const firstRecursive = components.findIndex(component => component.includes("**"));
+    const matchers = components.map(__pi_glob_regex);
+    const pending = [{ path: root, depth: 0 }];
+    while (pending.length) {
+      const current = pending.pop();
+      if (current.depth > 64) throw __pi_glob_limit(current.path);
+      if (current.depth > 0) {
+        // A native directory can be replaced after its parent's listing. A
+        // queued child must still be a directory without following a link;
+        // only the caller's explicit literal prefix can name a root alias.
+        const currentStat = __pi_glob_stat(current.path);
+        if (currentStat && (!currentStat.isDirectory() ||
+            (current.identity !== null && __pi_glob_identity(currentStat) !== current.identity))) {
+          const error = new Error("glob directory changed during traversal");
+          error.code = "ERR_FS_GLOB_CHANGED";
+          error.path = current.path;
+          throw error;
+        }
+        if (!currentStat) continue;
       }
-      for (const link of visible.symlinks) {
-        if (regex.test(link)) results.add(link);
+      let names = directories.get(current.path);
+      if (!names) {
+        names = __pi_glob_scan(current.path);
+        directories.set(current.path, names);
+      }
+      for (const name of names) {
+        const path = (current.path.endsWith("/") ? current.path : current.path + "/") + name;
+        account(path);
+        // Patterns without ** have a finite path depth. Before the first
+        // recursive component, skip unrelated wildcard branches as well.
+        if ((firstRecursive < 0 || current.depth < firstRecursive) &&
+            !matchers[current.depth]?.test(name)) continue;
+        const stat = statFor(path);
+        accept(path, stat, regex);
+        if (stat?.isDirectory() && (firstRecursive >= 0 || current.depth + 1 < components.length)) {
+          // lstat deliberately leaves child directory symlinks as leaves.
+          // The caller can name an admitted alias in a literal prefix, but
+          // wildcard traversal cannot turn it into an unbounded cycle.
+          pending.push({ path, depth: current.depth + 1, identity: __pi_glob_identity(stat) });
+        }
       }
     }
   }
@@ -13471,6 +13565,9 @@ export const constants = Object.freeze({
   W_OK: 2,
   X_OK: 1,
   F_OK: 0,
+  COPYFILE_EXCL: 1,
+  COPYFILE_FICLONE: 2,
+  COPYFILE_FICLONE_FORCE: 4,
   O_RDONLY: 0,
   O_WRONLY: 1,
   O_RDWR: 2,
@@ -14815,7 +14912,103 @@ function readDirectory(path, opts, limit) {
   }
   return names;
 }
-export function readdirSync(path, opts) { return readDirectory(path, opts); }
+export function readdirSync(path, opts) {
+  const recursive = opts && typeof opts === "object" ? opts.recursive : undefined;
+  if (recursive !== undefined && typeof recursive !== "boolean") {
+    const error = new TypeError("readdir recursive must be a boolean");
+    error.code = "ERR_INVALID_ARG_TYPE";
+    throw error;
+  }
+  if (!recursive) return readDirectory(path, opts);
+  const withFileTypes = !!opts.withFileTypes;
+  const encoding = opts.encoding ?? "utf8";
+  if (typeof encoding !== "string" || (encoding !== "buffer" && !Buffer.isEncoding(encoding))) {
+    const error = new TypeError("readdir encoding must be a supported Buffer encoding");
+    error.code = "ERR_INVALID_ARG_VALUE";
+    throw error;
+  }
+  const input = String(path ?? "");
+  const rootStat = statSync(input);
+  if (!rootStat.isDirectory()) {
+    const error = new Error("ENOTDIR: recursive readdir requires a directory");
+    error.code = "ENOTDIR";
+    throw error;
+  }
+  const limit = message => {
+    const error = new Error("recursive readdir " + message);
+    error.code = "ERR_FS_READDIR_LIMIT";
+    error.path = input;
+    return error;
+  };
+  const encode = name => encoding === "buffer" ? Buffer.from(name, "utf8")
+    : encoding === "utf8" || encoding === "utf-8" ? name : Buffer.from(name, "utf8").toString(encoding);
+  const nativeName = name => globalThis.process?.platform === "win32" ? name.replace(/\//g, "\\") : name;
+  const result = [], pending = [{ path: input, relative: "", depth: 0, ancestors: [] }];
+  let entryCount = 0;
+  for (let index = 0; index < pending.length; index++) {
+    const directory = pending[index];
+    if (directory.depth > 64) throw limit("depth limit is 64");
+    // Parent links are resolved through the existing read admission. Child
+    // symlinks are entries, never traversal edges; native aliases are checked
+    // against the active ancestry so bind-mount cycles also fail explicitly.
+    const directoryStat = index === 0 ? statSync(directory.path) : lstatSync(directory.path);
+    if (!directoryStat.isDirectory()) {
+      const error = new Error("recursive readdir directory changed during traversal");
+      error.code = "ERR_FS_READDIR_CHANGED";
+      error.path = directory.path;
+      throw error;
+    }
+    const identity = copyIdentity(directoryStat);
+    if (directory.depth !== 0 && identity !== directory.identity) {
+      const error = new Error("recursive readdir directory identity changed during traversal");
+      error.code = "ERR_FS_READDIR_CHANGED";
+      error.path = directory.path;
+      throw error;
+    }
+    const canonical = copyCanonicalPath(directory.path);
+    const inode = identity === null ? null : "inode:" + identity;
+    if (directory.ancestors.includes(canonical) || (inode !== null && directory.ancestors.includes(inode))) {
+      const error = new Error("ELOOP: recursive readdir detected a directory cycle");
+      error.code = "ELOOP";
+      throw error;
+    }
+    const ancestors = directory.ancestors.concat(canonical, inode === null ? [] : [inode]);
+    let children;
+    try { children = readDirectory(directory.path, { withFileTypes: true }, 4096); }
+    catch (error) {
+      if (error?.code === "ERR_FS_WATCHER_LIMIT") {
+        const bounded = limit("directory entry limit is 4096");
+        bounded.cause = error;
+        throw bounded;
+      }
+      throw error;
+    }
+    entryCount += children.length;
+    if (entryCount > 16384) throw limit("total entry limit is 16384");
+    for (const child of children) {
+      const childPath = __pi_vfs.childPrefix(directory.path) + child.name;
+      // The source can change after enumeration; fresh lstat distinguishes a
+      // replaced link from a directory before it can become a traversal edge.
+      const stat = lstatSync(childPath);
+      const relative = directory.relative ? directory.relative + "/" + child.name : child.name;
+      if (withFileTypes) {
+        result.push({
+          name: encode(child.name), parentPath: nativeName(directory.path),
+          isDirectory: () => stat.isDirectory(), isFile: () => stat.isFile(),
+          isSymbolicLink: () => stat.isSymbolicLink(),
+          isBlockDevice: () => stat.isBlockDevice(), isCharacterDevice: () => stat.isCharacterDevice(),
+          isFIFO: () => stat.isFIFO(), isSocket: () => stat.isSocket(),
+        });
+      } else {
+        result.push(encode(nativeName(relative)));
+      }
+      if (stat.isDirectory()) {
+        pending.push({ path: childPath, relative, depth: directory.depth + 1, ancestors, identity: copyIdentity(stat) });
+      }
+    }
+  }
+  return result;
+}
 // Recursive adapters use the same bounded, fail-closed scan as fs.watch.
 // This is not a new read capability: readDirectory retains path admission.
 export function __pi_read_watch_directory(path) { return readDirectory(path, undefined, 4096); }
@@ -14982,8 +15175,293 @@ export function rmSync(path, opts) {
   }
   throw new Error(`ENOENT: no such file or directory, rm '${String(path ?? "")}'`);
 }
-export function copyFileSync(src, dest, _mode) {
-  writeFileSync(dest, readFileSync(src));
+function copyFileFlags(mode) {
+  const flags = mode ?? 0;
+  if (typeof flags !== "number") {
+    const error = new TypeError("copyFile mode must be an integer flag mask");
+    error.code = "ERR_INVALID_ARG_TYPE";
+    throw error;
+  }
+  if (!Number.isInteger(flags) || flags < 0 || flags > 7) {
+    const error = new RangeError("copyFile mode must contain only COPYFILE flags");
+    error.code = "ERR_OUT_OF_RANGE";
+    throw error;
+  }
+  if ((flags & constants.COPYFILE_FICLONE_FORCE) !== 0) {
+    const error = new Error("copyFile forced reflinks are unavailable in PiJS");
+    error.code = "ENOTSUP";
+    throw error;
+  }
+  return flags;
+}
+export function copyFileSync(src, dest, mode = 0) {
+  const flags = copyFileFlags(mode);
+  // Optional FICLONE permits this byte-copy fallback. EXCL must reach the
+  // existing exclusive open directly: checking existence first would race
+  // persistent storage writers and could follow a dangling destination link.
+  writeFileSync(dest, readFileSync(src), {
+    flag: (flags & constants.COPYFILE_EXCL) !== 0 ? "wx" : "w",
+  });
+}
+
+function copyError(code, message, path, dest, cause) {
+  const error = code === "ERR_INVALID_ARG_TYPE" ? new TypeError(message) : new Error(message);
+  error.code = code;
+  error.syscall = "cp";
+  error.path = path;
+  error.dest = dest;
+  if (cause !== undefined) error.cause = cause;
+  return error;
+}
+
+function copyStat(path, follow = false) {
+  try { return follow ? statSync(path) : lstatSync(path); }
+  catch (error) { if (error?.code === "ENOENT") return undefined; throw error; }
+}
+
+function copyPathKey(path) {
+  const normalized = __pi_vfs.normalizePath(path);
+  return globalThis.process?.platform === "win32" || /^[A-Za-z]:\//.test(normalized)
+    ? normalized.toLowerCase() : normalized;
+}
+
+function copyIdentity(stat) {
+  return stat && Number.isSafeInteger(stat.ino) && stat.ino > 0
+    ? String(stat.dev) + ":" + String(stat.ino) : null;
+}
+
+function copyKind(stat) {
+  return stat.isDirectory() ? "dir" : stat.isFile() ? "file" : stat.isSymbolicLink() ? "link" : "other";
+}
+
+// Resolve an absent destination through its nearest existing ancestor, too:
+// a missing leaf below a native or virtual alias must not hide tree overlap.
+function copyCanonicalPath(path, entryOnly = false) {
+  let current = __pi_vfs.resolvePathForRead(path, !entryOnly);
+  const suffix = [];
+  if (entryOnly) {
+    const parent = __pi_vfs.dirname(current);
+    suffix.push(current.slice(__pi_vfs.childPrefix(parent).length));
+    current = parent;
+  }
+  for (;;) {
+    const stat = copyStat(current, true);
+    if (stat) {
+      if (suffix.length && !stat.isDirectory()) {
+        throw copyError("ENOTDIR", "cp destination parent is not a directory", path);
+      }
+      const canonical = String(realpathSync(current));
+      return copyPathKey(suffix.length
+        ? __pi_vfs.childPrefix(canonical) + suffix.reverse().join("/") : canonical);
+    }
+    if (copyStat(current)?.isSymbolicLink()) {
+      throw copyError("ERR_FS_CP_EINVAL", "cp cannot traverse a dangling destination link", path);
+    }
+    const parent = __pi_vfs.dirname(current);
+    if (parent === current) throw copyError("ENOENT", "cp ancestor does not exist", path);
+    suffix.push(current.slice(__pi_vfs.childPrefix(parent).length));
+    current = parent;
+  }
+}
+
+function copyDirectoryEntries(path) {
+  try { return readDirectory(path, { withFileTypes: true }, 4096); }
+  catch (error) {
+    if (error?.code === "ERR_FS_WATCHER_LIMIT") {
+      throw copyError("ERR_FS_CP_LIMIT", "cp directory entry limit is 4096", path, undefined, error);
+    }
+    throw error;
+  }
+}
+
+async function copyTree(src, dest, opts = {}) {
+  const scope = globalThis.__pi_fs_watch_runtime;
+  if (!scope) throw new Error("node:fs operation scope unavailable");
+  const owner = scope.owner(), generation = scope.generation();
+  const assertScope = () => {
+    if (scope.owner() !== owner || scope.generation() !== generation) {
+      throw copyError("EACCES", "cp extension scope changed or runtime was reset");
+    }
+  };
+  if (opts === null || typeof opts !== "object") {
+    throw copyError("ERR_INVALID_ARG_TYPE", "cp options must be an object");
+  }
+  // Capture and validate caller options before any path access or filter call.
+  const flags = copyFileFlags(opts.mode);
+  const options = {};
+  for (const name of ["recursive", "dereference", "force", "errorOnExist", "preserveTimestamps", "verbatimSymlinks"]) {
+    const value = opts[name];
+    options[name] = value === undefined ? name === "force" : value;
+    if (typeof options[name] !== "boolean") {
+      throw copyError("ERR_INVALID_ARG_TYPE", "cp " + name + " must be a boolean");
+    }
+  }
+  const filter = opts.filter;
+  if (filter !== undefined && typeof filter !== "function") {
+    throw copyError("ERR_INVALID_ARG_TYPE", "cp filter must be a function");
+  }
+  assertScope();
+  const source = String(src ?? ""), destination = String(dest ?? "");
+  assertScope();
+  const plan = [], pending = [{ src: source, dest: destination, depth: 0, ancestors: [] }];
+  let visited = 0;
+  const inspect = entry => {
+    assertScope();
+    const resolvedSource = __pi_vfs.resolvePathForRead(entry.src, options.dereference);
+    const resolvedDestination = __pi_vfs.resolvePathForWrite(entry.dest, false);
+    const stat = options.dereference ? statSync(entry.src) : lstatSync(entry.src);
+    const kind = copyKind(stat);
+    if (kind === "other") throw copyError("ERR_FS_CP_EINVAL", "cp requires regular files, directories or virtual symlinks", entry.src, entry.dest);
+    if (kind === "dir" && !options.recursive) {
+      throw copyError("ERR_FS_EISDIR", "cp requires recursive: true to copy a directory", entry.src, entry.dest);
+    }
+    const existing = copyStat(entry.dest);
+    if (existing && (kind === "dir") !== existing.isDirectory()) {
+      throw copyError(kind === "dir" ? "ERR_FS_CP_DIR_TO_NON_DIR" : "ERR_FS_CP_NON_DIR_TO_DIR",
+        "cp cannot replace a directory with a non-directory or vice versa", entry.src, entry.dest);
+    }
+    let skip = false;
+    if (existing && kind !== "dir" && (!options.force || (flags & constants.COPYFILE_EXCL) !== 0)) {
+      const exists = copyError("EEXIST", "cp destination already exists", entry.src, entry.dest);
+      if (!options.force && options.errorOnExist) {
+        throw copyError("ERR_FS_CP_EEXIST", "cp destination already exists", entry.src, entry.dest, exists);
+      }
+      // Preserve explicitly requested exclusive creation even when force is
+      // false. An implicit skip must not hide an explicit EXCL failure.
+      if ((flags & constants.COPYFILE_EXCL) !== 0) throw exists;
+      skip = true;
+    }
+    if (!skip && existing?.isSymbolicLink()) {
+      throw copyError("ERR_PI_SHIM_UNSUPPORTED_OPERATION", "cp cannot replace a destination symlink", entry.src, entry.dest);
+    }
+    let link;
+    if (kind === "link" && !skip) {
+      if (!__pi_vfs.symlinks.has(resolvedSource) || __pi_vfs.isPersistentPath(resolvedDestination)) {
+        throw copyError("ERR_PI_SHIM_UNSUPPORTED_OPERATION", "cp symlink creation requires virtual source and destination entries; use dereference for admitted targets", entry.src, entry.dest);
+      }
+      if (existing && !__pi_vfs.files.has(resolvedDestination)) {
+        throw copyError("ERR_PI_SHIM_UNSUPPORTED_OPERATION", "cp cannot replace a native entry with a virtual symlink", entry.src, entry.dest);
+      }
+      link = readlinkSync(entry.src);
+      if (!options.verbatimSymlinks) {
+        const absolute = /^(?:\/|[A-Za-z]:[\\/])/.test(link);
+        link = __pi_vfs.normalizePath(absolute ? link : __pi_vfs.childPrefix(__pi_vfs.dirname(entry.src)) + link);
+      }
+    }
+    if (!skip && options.preserveTimestamps && kind !== "link" && __pi_vfs.isPersistentPath(resolvedDestination)) {
+      throw copyError("ERR_PI_SHIM_UNSUPPORTED_OPERATION", "cp cannot preserve timestamps in persistent storage", entry.src, entry.dest);
+    }
+    return { kind, stat, identity: copyIdentity(stat), skip, link,
+      sourceKey: copyCanonicalPath(entry.src, kind === "link"),
+      destinationKey: copyCanonicalPath(entry.dest, existing?.isSymbolicLink()),
+      destinationIdentity: copyIdentity(existing) };
+  };
+  // Bound metadata and plan memory, avoid call-stack recursion, and finish
+  // every async filter and unsupported-operation check before creating files.
+  while (pending.length) {
+    const entry = pending.pop();
+    if (++visited > 16384 || entry.depth > 64) {
+      throw copyError("ERR_FS_CP_LIMIT", "cp traversal limit is 16384 entries and 64 directory levels", entry.src, entry.dest);
+    }
+    if (filter) {
+      assertScope();
+      const accepted = await filter(entry.src, entry.dest);
+      assertScope();
+      if (!accepted) continue;
+    }
+    Object.assign(entry, inspect(entry));
+    if (entry.sourceKey === entry.destinationKey ||
+        (entry.identity !== null && entry.identity === entry.destinationIdentity) ||
+        (entry.kind === "dir" && (entry.destinationKey.startsWith(__pi_vfs.childPrefix(entry.sourceKey)) ||
+          entry.sourceKey.startsWith(__pi_vfs.childPrefix(entry.destinationKey))))) {
+      throw copyError("ERR_FS_CP_EINVAL", "cp source and destination overlap", entry.src, entry.dest);
+    }
+    if (entry.kind === "dir") {
+      const identity = entry.identity === null ? null : "inode:" + entry.identity;
+      if (entry.ancestors.includes(entry.sourceKey) || (identity && entry.ancestors.includes(identity))) {
+        throw copyError("ELOOP", "cp detected a directory symlink cycle", entry.src, entry.dest);
+      }
+      const ancestors = entry.ancestors.concat(entry.sourceKey, identity === null ? [] : [identity]);
+      const children = copyDirectoryEntries(entry.src);
+      if (visited + pending.length + children.length > 16384) {
+        throw copyError("ERR_FS_CP_LIMIT", "cp traversal entry limit is 16384", entry.src, entry.dest);
+      }
+      for (let index = children.length - 1; index >= 0; index--) {
+        const name = children[index].name;
+        pending.push({ src: __pi_vfs.childPrefix(entry.src) + name,
+          dest: __pi_vfs.childPrefix(entry.dest) + name, depth: entry.depth + 1, ancestors });
+      }
+    }
+    plan.push(entry);
+  }
+  if (!plan.length) return;
+  const sourceNames = new Set(plan.map(entry => entry.sourceKey));
+  const sourceIdentities = new Set(plan.map(entry => entry.identity).filter(value => value !== null));
+  const sourceDirectories = new Set(plan.filter(entry => entry.kind === "dir").map(entry => entry.sourceKey));
+  const sortedDirectories = Array.from(sourceDirectories).sort();
+  const containsSourceDirectory = path => {
+    const prefix = __pi_vfs.childPrefix(path);
+    let low = 0, high = sortedDirectories.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (sortedDirectories[middle] < prefix) low = middle + 1; else high = middle;
+    }
+    return low < sortedDirectories.length && sortedDirectories[low].startsWith(prefix);
+  };
+  const validate = entry => {
+    const current = inspect(entry);
+    if (current.kind !== entry.kind || current.sourceKey !== entry.sourceKey || current.identity !== entry.identity ||
+        current.destinationKey !== entry.destinationKey) {
+      throw copyError("ERR_FS_CP_EINVAL", "cp paths changed while preparing the copy", entry.src, entry.dest);
+    }
+    if (sourceNames.has(current.destinationKey) ||
+        (current.destinationIdentity !== null && sourceIdentities.has(current.destinationIdentity)) ||
+        (current.kind === "dir" && containsSourceDirectory(current.destinationKey))) {
+      throw copyError("ERR_FS_CP_EINVAL", "cp source and destination overlap", entry.src, entry.dest);
+    }
+    let ancestor = current.destinationKey;
+    for (;;) {
+      if (sourceDirectories.has(ancestor)) throw copyError("ERR_FS_CP_EINVAL", "cp destination is inside the source tree", entry.src, entry.dest);
+      const parent = __pi_vfs.dirname(ancestor);
+      if (parent === ancestor) break;
+      ancestor = parent;
+    }
+    return current;
+  };
+  // Later filters can rewrite earlier paths. Revalidate the complete plan
+  // before the first write, then every entry at its actual mutation boundary.
+  for (const entry of plan) validate(entry);
+  for (const entry of plan) {
+    const current = validate(entry);
+    if (current.skip) continue;
+    if (entry.kind === "dir") {
+      mkdirSync(entry.dest, { recursive: true });
+    } else if (entry.kind === "link") {
+      if (copyStat(entry.dest)) unlinkSync(entry.dest);
+      mkdirSync(__pi_vfs.dirname(entry.dest), { recursive: true });
+      symlinkSync(current.link, entry.dest);
+    } else {
+      mkdirSync(__pi_vfs.dirname(entry.dest), { recursive: true });
+      try { copyFileSync(entry.src, entry.dest, flags | (options.force ? 0 : constants.COPYFILE_EXCL)); }
+      catch (error) {
+        if (options.force || error?.code !== "EEXIST") throw error;
+        if (options.errorOnExist) throw copyError("ERR_FS_CP_EEXIST", "cp destination already exists", entry.src, entry.dest, error);
+        if ((flags & constants.COPYFILE_EXCL) !== 0) throw error;
+        continue;
+      }
+    }
+    entry.copied = true;
+  }
+  // Directory timestamps must be applied after their children are created.
+  if (options.preserveTimestamps) {
+    for (let index = plan.length - 1; index >= 0; index--) {
+      const entry = plan[index];
+      if (entry.copied && entry.kind !== "link") {
+        assertScope();
+        utimesSync(entry.dest, entry.stat.atimeMs / 1000, entry.stat.mtimeMs / 1000);
+      }
+    }
+  }
 }
 export function renameSync(oldPath, newPath) {
   const src = __pi_vfs.resolvePathForWrite(oldPath, false);
@@ -16188,6 +16666,7 @@ function makeFileHandle(fd) {
 }
 
 export const promises = {
+  constants,
   access: async (path, mode) => accessSync(path, mode),
   mkdir: async (path, opts) => mkdirSync(path, opts),
   mkdtemp: async (prefix, _opts) => {
@@ -16206,12 +16685,7 @@ export const promises = {
   rm: async (path, opts) => rmSync(path, opts),
   rename: async (oldPath, newPath) => renameSync(oldPath, newPath),
   copyFile: async (src, dest, mode) => copyFileSync(src, dest, mode),
-  cp: async (src, dest, opts) => {
-    if (opts && opts.recursive) {
-      throw new Error("node:fs.promises.cp recursive copy is not supported in PiJS");
-    }
-    return copyFileSync(src, dest);
-  },
+  cp: copyTree,
   appendFile: async (path, data, opts) => appendFileSync(promiseFileTarget(path), data, opts),
   open: async (path, flags = "r", mode) => makeFileHandle(openSync(path, flags, mode)),
   truncate: async (path, len = 0) => truncateSync(path, len),
@@ -16230,6 +16704,7 @@ export default { constants, existsSync, readFileSync, appendFileSync, writeFileS
         compressed_js_literal!(r"
 import fs from 'node:fs';
 
+export const constants = fs.constants;
 export async function access(path, mode) { return fs.promises.access(path, mode); }
 export async function mkdir(path, opts) { return fs.promises.mkdir(path, opts); }
 export async function mkdtemp(prefix, opts) { return fs.promises.mkdtemp(prefix, opts); }
@@ -16244,15 +16719,9 @@ export async function realpath(path, opts) { return fs.promises.realpath(path, o
 export async function readdir(path, opts) { return fs.promises.readdir(path, opts); }
 export async function rm(path, opts) { return fs.promises.rm(path, opts); }
 export async function lstat(path) { return fs.promises.lstat(path); }
-export async function copyFile(src, dest) { return fs.promises.copyFile(src, dest); }
+export async function copyFile(src, dest, mode) { return fs.promises.copyFile(src, dest, mode); }
 export async function cp(src, dest, opts = {}) {
-  if (typeof fs.promises.cp === 'function') {
-    return fs.promises.cp(src, dest, opts);
-  }
-  if (opts && opts.recursive) {
-    throw new Error('node:fs/promises.cp recursive copy is not supported in PiJS');
-  }
-  return fs.promises.copyFile(src, dest);
+  return fs.promises.cp(src, dest, opts);
 }
 export async function rename(oldPath, newPath) { return fs.promises.rename(oldPath, newPath); }
 export async function chmod(path, mode) { return fs.promises.chmod(path, mode); }
@@ -16261,7 +16730,7 @@ export async function utimes(path, atime, mtime) { return fs.promises.utimes(pat
 export async function appendFile(path, data, opts) { return fs.promises.appendFile(path, data, opts); }
 export async function open(path, flags, mode) { return fs.promises.open(path, flags, mode); }
 export async function truncate(path, len) { return fs.promises.truncate(path, len); }
-export default { access, mkdir, mkdtemp, readFile, writeFile, unlink, readlink, symlink, rmdir, stat, lstat, realpath, readdir, rm, copyFile, cp, rename, chmod, chown, utimes, appendFile, open, truncate };
+export default { constants, access, mkdir, mkdtemp, readFile, writeFile, unlink, readlink, symlink, rmdir, stat, lstat, realpath, readdir, rm, copyFile, cp, rename, chmod, chown, utimes, appendFile, open, truncate };
 ")
         .trim()
         .to_string(),
@@ -18088,10 +18557,11 @@ class Readable extends Stream {
     return super.destroy(error);
   }
 
-  pipe(dest) {
+  pipe(dest, options = {}) {
     if (!dest || typeof dest.write !== "function") {
       throw new Error("stream.pipe destination must implement write()");
     }
+    const endDestination = options?.end !== false;
 
     let active = true;
     let attached = true;
@@ -18128,6 +18598,13 @@ class Readable extends Stream {
     };
     const onEnd = () => {
       if (!active || !attached) return;
+      if (!endDestination) {
+        // EOF releases this connection, not the caller's writable lifetime.
+        // Pending writes and any later failure belong to the destination's
+        // owner; do not retain pipe listeners until its eventual finish.
+        cleanup();
+        return;
+      }
       detachSource();
       try {
         if (typeof dest.end === "function") dest.end();
@@ -19154,11 +19631,14 @@ class Writable extends Stream {
               if (err) {
                 onError(err);
               } else {
-                // Auto-destroy can own asynchronous resource cleanup. Keep
-                // its observers and Web close pending until that owner closes.
-                const expectsClose = (nodeWritable._autoDestroy ??
-                  nodeWritable._writableState?.autoDestroy) === true &&
-                  nodeWritable._writableState?.emitClose !== false;
+                // A Duplex's readable side can outlive this writable adapter.
+                // Its finish does not start auto-destruction until that side
+                // also ends; waiting for close here would strand its reader.
+                // Already-started destruction still owns asynchronous cleanup.
+                const allSidesComplete = !__streamHasReadable(nodeWritable) ||
+                  __streamReadComplete(nodeWritable);
+                const expectsClose = __streamEmitsClose(nodeWritable) &&
+                  (nodeWritable.destroyed || (__streamAutoDestroys(nodeWritable) && allSidesComplete));
                 if (nodeWritable.closed) onClose();
                 else if (!expectsClose) finishClose();
               }
@@ -19437,7 +19917,7 @@ function pipeline(...args) {
   return __streamPipeline(args, callback);
 }
 
-function __streamPipeline(args, callback, signal, consumeFunctionOutput = false) {
+function __streamPipeline(args, callback, signal, consumeFunctionOutput = false, endDestination = true) {
   __streamValidateSignal(signal);
   const streams = args.length === 1 && Array.isArray(args[0]) ? args[0].slice() : args;
   if (streams.length < 2) throw new Error("pipeline requires at least two streams");
@@ -19467,7 +19947,8 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
       if (writable && (typeof stream.write !== "function" || typeof stream.end !== "function")) {
         throw new TypeError(`pipeline destination at index ${index} is not writable`);
       }
-      stages.push({ node: stream, readable, writable, input: stream, output: stream });
+      stages.push({ node: stream, readable, writable, input: stream, output: stream,
+        borrowed: !endDestination && !readable });
       continue;
     }
     const webReadable = typeof stream?.getReader === "function" ? stream : stream?.readable;
@@ -19481,6 +19962,7 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
       stages.push({
         webReadable: readable ? webPort(webReadable, webReaders, index) : null,
         webWritable: writable ? webPort(webWritable, webWriters, index) : null,
+        borrowed: !endDestination && !readable,
       });
       continue;
     }
@@ -19497,24 +19979,26 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
   let completionValue = functionDestination ? undefined : last;
   let pendingFunctions = 0;
   const records = [];
-  const recordFor = (stream, readable, writable) => {
+  const recordFor = (stream, readable, writable, borrowed = false) => {
     const record = {
-      stream, readable, writable,
-      complete: false, closed: stream.closed === true, waitClose: false,
-      observer: null, onError: null, onClose: null,
+      stream, readable, writable, borrowed,
+      complete: borrowed, closed: stream.closed === true, waitClose: false,
+      observer: null, onError: null, onClose: null, onFinish: null,
     };
     records.push(record);
     return record;
   };
   for (const stage of stages) {
-    if (stage.node) recordFor(stage.node, stage.readable, stage.writable);
+    if (stage.node) recordFor(stage.node, stage.readable, stage.writable, stage.borrowed);
   }
   if (functionDestination) recordFor(last, false, true);
   const connections = [];
   let failure = null;
   let settingUp = true;
   let destroying = false;
+  let completing = false;
   let settled = false;
+  let releaseDestination = null;
   const unpipe = () => {
     let error = null;
     while (connections.length) {
@@ -19530,16 +20014,55 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
       record.observer?.();
       if (record.onError) record.stream.removeListener("error", record.onError);
       if (record.onClose) record.stream.removeListener("close", record.onClose);
+      if (record.onFinish) record.stream.removeListener("finish", record.onFinish);
     }
   };
   const maybeComplete = () => {
-    if (settled || settingUp || destroying || pendingFunctions > 0) return;
+    if (settled || settingUp || destroying || completing || pendingFunctions > 0) return;
     if (failure) {
       if (records.some(record => record.waitClose && !record.closed && record.stream.closed !== true)) return;
     } else {
       if (records.some(record => !record.complete)) return;
-      const error = unpipe();
-      if (error) { fail(error); return; }
+      let cleanupError = null;
+      // Foreign unpipe/release hooks can emit close and start asynchronous
+      // destruction before returning. Keep their nested completion checks
+      // behind the entire cleanup operation, even if fail() runs inside it.
+      completing = true;
+      try {
+        cleanupError = unpipe();
+        if (!cleanupError && !failure) {
+          const retired = records.find(record => record.borrowed && (record.stream.errored ||
+            record.stream.destroyed || record.stream.closed || record.stream.writableEnded ||
+            __streamWriteComplete(record.stream)));
+          if (retired) {
+            // An asynchronous destroy publishes its state before error/close.
+            // Do not acknowledge success while the borrowed owner is retiring.
+            cleanupError = retired.stream.errored || __streamError("ERR_STREAM_PREMATURE_CLOSE", "borrowed destination is no longer writable");
+          } else if (releaseDestination) {
+            // A borrowed Web writer stays locked until every upstream cleanup
+            // succeeds. Releasing it at input EOF would abandon late failures.
+            const release = releaseDestination;
+            releaseDestination = null;
+            // A foreign unpipe hook can synchronously error a Web stream;
+            // its writer.closed rejection is observed in the next microtask.
+            // Retain ownership until that already-queued failure can win.
+            __streamQueueMicrotask(() => {
+              let releaseError = null;
+              try { if (!failure) release(); }
+              catch (error) { releaseError = __streamToError(error); }
+              completing = false;
+              if (releaseError) fail(releaseError);
+              maybeComplete();
+            });
+            return;
+          }
+        }
+      } catch (error) {
+        cleanupError = __streamToError(error);
+      }
+      completing = false;
+      if (cleanupError) { fail(cleanupError); maybeComplete(); return; }
+      if (failure) { maybeComplete(); return; }
     }
     settled = true;
     // Function stages share one lifetime, including pipelines with no caller
@@ -19590,13 +20113,24 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
     record.onError = (error) => { if (!deferFunctionReturn(record, error)) fail(error); };
     record.onClose = () => {
       record.closed = true;
+      if (record.borrowed && !failure) {
+        fail(record.stream.errored || __streamError("ERR_STREAM_PREMATURE_CLOSE", "borrowed destination closed during pipeline"));
+        return;
+      }
       if (record.deferredError && record.consumerFunction.complete) finishFunction(record.consumerFunction);
       maybeComplete();
     };
     record.stream.on("error", record.onError);
     record.stream.on("close", record.onClose);
+    if (record.borrowed) {
+      record.onFinish = () => fail(__streamError("ERR_STREAM_PREMATURE_CLOSE", "borrowed destination ended during pipeline"));
+      record.stream.on("finish", record.onFinish);
+    }
   };
   const observe = (record) => {
+    // A forwarding writer below accounts for this pipeline's admitted
+    // writes. The caller's shared destination has no EOF obligation.
+    if (record.borrowed) return;
     record.observer = __observeStreamCompletion(record.stream, record, (error) => {
       if (error) {
         if (!deferFunctionReturn(record, error)) fail(error);
@@ -19656,6 +20190,96 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
       catch (_) { record.waitClose = false; }
     }
     return stream;
+  };
+  const borrowNodeWritable = (destination) => {
+    let active = null;
+    const retire = () => {
+      if (!active) return;
+      const entry = active;
+      active = null;
+      destination.removeListener("drain", entry.onDrain);
+    };
+    // A non-ending pipe's EOF says nothing about an unpressured final
+    // write. This private endpoint finishes only after the real destination
+    // has acknowledged every callback and, when needed, its drain event.
+    return own(new Writable({
+      objectMode: true, highWaterMark: 1, decodeStrings: false,
+      write(chunk, _encoding, callback) {
+        const entry = { started: false, written: false, drained: false, needsDrain: false, onDrain: null };
+        active = entry;
+        const finish = () => {
+          if (active !== entry || !entry.started || !entry.written || entry.needsDrain) return;
+          retire();
+          callback(null);
+        };
+        entry.onDrain = () => {
+          if (active !== entry) return;
+          entry.drained = true;
+          entry.needsDrain = false;
+          finish();
+        };
+        try {
+          destination.on("drain", entry.onDrain);
+          const accepted = destination.write(chunk, (error) => {
+            if (active !== entry) return;
+            if (error) { retire(); callback(error); }
+            else { entry.written = true; finish(); }
+          });
+          if (active !== entry) return;
+          entry.started = true;
+          entry.needsDrain = accepted === false && !entry.drained;
+          finish();
+        } catch (error) {
+          if (active === entry) { retire(); callback(error); }
+        }
+      },
+      destroy(error, callback) {
+        retire();
+        // The original destination has its own pipeline ownership record;
+        // failure destroys it once and waits for its actual close there.
+        callback(error);
+      },
+    }), false, true);
+  };
+  const borrowWebWritable = (destination) => {
+    let writer, released = false;
+    const release = () => {
+      if (released) return;
+      writer.releaseLock();
+      released = true;
+    };
+    const adapter = new Writable({
+      objectMode: true, highWaterMark: 1, decodeStrings: false, autoDestroy: false,
+      write(chunk, _encoding, callback) {
+        Promise.resolve().then(() => writer.write(chunk))
+          .then(() => callback(null), error => callback(__streamToError(error)));
+      },
+      destroy(error, callback) {
+        if (released) { callback(error); return; }
+        const done = (failure) => {
+          try { release(); }
+          catch (cause) { failure = failure || __streamToError(cause); }
+          callback(failure);
+        };
+        // Start abort before awaiting cleanup; a Web writer can still own
+        // an in-flight write, and its abort promise owns that settlement.
+        Promise.resolve().then(() => writer.abort(error))
+          .then(() => done(null), failure => done(__streamToError(failure)));
+      },
+    });
+    writer = destination.getWriter();
+    releaseDestination = () => { release(); adapter.destroy(); };
+    own(adapter, false, true);
+    writer.closed?.then(() => {
+      if (!released && !adapter.destroyed) {
+        fail(__streamError("ERR_STREAM_PREMATURE_CLOSE", "borrowed Web destination closed during pipeline"));
+      }
+    }, error => {
+      // Mark failure before asynchronous abort: an already-finished adapter
+      // must not let the last source cleanup release its lock as success.
+      if (!released && !adapter.destroyed) fail(error);
+    });
+    return adapter;
   };
   const iterableSource = (iterable, producerFunction) => {
     // Raw pipeline iterables preserve iteration semantics; only the public
@@ -19773,19 +20397,27 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
         invokeFunction(stage, index);
       } else if (stage.iterable) {
         stage.output = iterableSource(stage.iterable);
+      } else if (stage.node && stage.borrowed) {
+        stage.input = borrowNodeWritable(stage.node);
       } else if (!stage.node) {
         // Object mode preserves Web values and typed-array views. Each
         // adapter still bounds its queue and pulls only under downstream
         // demand. The Web transform itself connects these two owned sides.
         if (stage.webReadable) stage.output = own(Readable.fromWeb(stage.webReadable, { objectMode: true }), true, false);
         if (failure || signal?.aborted) break;
-        if (stage.webWritable) stage.input = own(Writable.fromWeb(stage.webWritable, { objectMode: true, decodeStrings: false }), false, true);
+        if (stage.webWritable) stage.input = stage.borrowed ? borrowWebWritable(stage.webWritable)
+          : own(Writable.fromWeb(stage.webWritable, { objectMode: true, decodeStrings: false }), false, true);
       }
     }
     for (const record of records) {
       if (record.stream.errored) {
         if (deferFunctionReturn(record, record.stream.errored)) continue;
         fail(record.stream.errored);
+        break;
+      }
+      if (record.borrowed && (record.stream.destroyed || record.closed ||
+          record.stream.writableEnded || __streamWriteComplete(record.stream))) {
+        fail(__streamError("ERR_STREAM_PREMATURE_CLOSE", "borrowed destination is no longer writable"));
         break;
       }
       if ((record.stream.destroyed || record.closed) &&
@@ -19819,16 +20451,18 @@ function __streamPipeline(args, callback, signal, consumeFunctionOutput = false)
 const promises = {
   pipeline: (...args) => new Promise((resolve, reject) => {
     const tail = args[args.length - 1];
-    let signal;
-    if (tail && typeof tail === "object" && "signal" in tail &&
-        typeof tail.write !== "function" && !Array.isArray(tail)) {
-      if (tail.end === false) throw new TypeError("pipeline end: false is unsupported");
-      signal = args.pop().signal;
+    let options = {};
+    if (tail && typeof tail === "object" && !Array.isArray(tail) &&
+        typeof tail.on !== "function" && typeof tail.write !== "function" &&
+        typeof tail.getWriter !== "function" && typeof tail.getReader !== "function" &&
+        typeof tail.readable?.getReader !== "function" && typeof tail.writable?.getWriter !== "function" &&
+        typeof tail[Symbol.asyncIterator] !== "function" && typeof tail[Symbol.iterator] !== "function") {
+      options = args.pop();
     }
     __streamPipeline(args, (error, stream) => {
       if (error) reject(error);
       else resolve(stream);
-    }, signal, true);
+    }, options.signal, true, options.end !== false);
   }),
   finished: (stream, options) => new Promise((resolve, reject) => {
     __observeStreamCompletion(stream, options ?? {}, (error) => {
@@ -34518,10 +35152,13 @@ mod tests {
         // real Writable corking removes 62 bytes (4091581a1).
         // Constructor signals cancel file transfers without opening pre-aborted
         // paths or changing the ownership of supplied descriptors.
+        // Exclusive file copies, preflighted recursive copies and bounded
+        // recursive directory discovery deliberately change this source.
+        // Exact-source diagnostics cover these edits; native DSR is pending.
         (
             "node:fs",
-            112_468,
-            "6004a43503f16543a2e1f99e824006c0d73c4543683c02f961c26ba4b24e1307",
+            130_323,
+            "cae90abee210aab1510efbc74c3e7095b967205b7db9d60b3e6765d997a6752d",
         ),
         // Recursive chokidar adapters reuse the admitted polling lifecycle.
         // The bridge adds a read-only reset generation and scheduler clock;
@@ -34567,10 +35204,13 @@ mod tests {
         // and retire listeners only after all owned stream sides complete.
         // Iterable factories, async-generator transforms and function sinks
         // share cancellation, bound demand and await every admitted return.
+        // Caller-owned writable lifetimes and end:false pipelines add 7_804
+        // reviewed source bytes. Exact-source diagnostics retain existing
+        // controls; this receipt is not a native execution claim.
         (
             "node:stream",
-            85_678,
-            "846275a3d45783c1570126c22a42c16ab51ea9da33b0b2ab56e2816f230b890b",
+            93_482,
+            "123d596c2dc7a0205a7458fbe5003f0801437efdd2c33aa2d9a21c00b44c6edb",
         ),
         // First receipt for node:zlib: its 3,065-byte whole-buffer subset
         // grows to 10,729 bytes with native incremental Transform factories,
@@ -48971,6 +49611,161 @@ globalThis.retainedDecompressor = new DecompressionStream('deflate');
     }
 
     #[test]
+    fn pijs_glob_discovery_preserves_patterns_and_all_result_surfaces() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const glob = await import('glob');
+const root = '/glob-discovery';
+fs.mkdirSync(root + '/src/nested', { recursive: true });
+fs.mkdirSync(root + '/notes', { recursive: true });
+fs.writeFileSync(root + '/src/main.rs', 'main');
+fs.writeFileSync(root + '/src/nested/x.rs', 'library');
+fs.writeFileSync(root + '/src/nested/extra.txt', 'text');
+fs.writeFileSync(root + '/notes/plan.md', 'plan');
+fs.symlinkSync('.', root + '/src/cycle');
+const options = { cwd: root, nodir: true };
+const expected = ['src/main.rs', 'src/nested/x.rs'];
+const same = (actual, wanted) => JSON.stringify(actual) === JSON.stringify(wanted);
+check(same(glob.globSync('src/*.rs', options), ['src/main.rs']), 'single star stays at its authored directory depth');
+check(same(glob.globSync('src/**/*.rs', options), expected), 'double star discovers nested matches without following a directory cycle');
+check(same(glob.globSync('src/n*/?.rs', options), ['src/nested/x.rs']), 'wildcard path components and question marks retain matching behavior');
+check(same(glob.globSync(['notes/*.md', 'src/**/*.rs', 'src/*.rs'], options), ['notes/plan.md', ...expected]),
+    'multiple patterns merge sorted matches without duplicates');
+check(same(glob.globSync('src/**/*.rs', { ...options, absolute: true }), expected.map(path => root + '/' + path)),
+    'absolute option returns complete paths');
+check(same(glob.globSync(root + '/src/*.rs'), [root + '/src/main.rs']), 'absolute patterns retain absolute output');
+check(same(glob.globSync('src/*', { cwd: root }), ['src/cycle', 'src/main.rs', 'src/nested']),
+    'directory and symbolic-link entries remain visible when nodir is false');
+check(same(glob.globSync('src/*', options), ['src/main.rs']), 'nodir retains the existing exclusion of directories and symlink entries');
+check(same(glob.globSync('src/main.rs', options), ['src/main.rs']), 'literal file patterns resolve directly');
+check(same(glob.globSync('missing/**/*.rs', options), []), 'a missing literal directory prefix has no matches');
+check(same(glob.globSync('src/main.rs/*.rs', options), []), 'a non-directory prefix has no matches');
+check(same(await success(glob.glob('src/**/*.rs', options), 'promise glob'), expected), 'promise glob uses the same discovery');
+const callback = await success(new Promise((resolve, reject) => glob.glob('src/**/*.rs', options,
+    (error, paths) => error ? reject(error) : resolve(paths))), 'callback glob');
+check(same(callback, expected), 'callback glob uses the same discovery');
+check(same(new glob.Glob('src/**/*.rs', options).found, expected), 'Glob found exposes the same discovered files');
+fs.writeFileSync(root + '/[literal].txt', 'literal');
+check(same(glob.globSync('[literal].txt', { cwd: root }), ['[literal].txt']), 'bracket characters retain the existing literal matching behavior');
+fs.symlinkSync(root + '/src', root + '/alias');
+check(same(glob.globSync(root + '/alias/**/*.rs', { nodir: true }), [root + '/alias/main.rs', root + '/alias/nested/x.rs']),
+    'a caller-authored literal directory alias remains usable without following child cycles');
+return checks;
+",
+            16,
+        );
+    }
+
+    #[test]
+    fn pijs_glob_discovery_bounds_unique_entries_and_rejects_partial_results() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const glob = await import('glob');
+const root = '/glob-discovery-bounds';
+fs.mkdirSync(root + '/deep', { recursive: true });
+let deep = root + '/deep';
+for (let i = 0; i < 65; i++) { deep += '/d'; fs.mkdirSync(deep); }
+fs.writeFileSync(deep + '/last.rs', 'last');
+const depth = await settle(Promise.resolve().then(() => glob.globSync(root + '/deep/**/*.rs')), 'glob depth');
+check(!depth.ok && depth.error.code === 'ERR_FS_GLOB_LIMIT', 'deep discovery fails explicitly instead of silently truncating matches');
+fs.mkdirSync(root + '/wide');
+for (let i = 0; i < 4097; i++) fs.writeFileSync(root + '/wide/file-' + i, 'x');
+const width = await settle(glob.glob(root + '/wide/*'), 'glob width');
+check(!width.ok && width.error.code === 'ERR_FS_GLOB_LIMIT', 'wide discovery rejects partial directory results through the promise surface');
+for (let directory = 0; directory < 3; directory++) {
+    const path = root + '/mixed/d' + directory;
+    fs.mkdirSync(path, { recursive: true });
+    for (let i = 0; i < 3000; i++) fs.writeFileSync(path + '/file-' + i + (i % 2 ? '.js' : '.ts'), 'x');
+}
+const both = glob.globSync(['*/*.ts', '*/*.js'], { cwd: root + '/mixed', nodir: true });
+check(both.length === 9000 && new Set(both).size === 9000, 'overlapping scans count unique entries instead of exhausting the budget twice');
+check(glob.globSync(Array(300).fill('*/*.ts'), { cwd: root + '/mixed', nodir: true }).length === 4500,
+    'duplicate patterns are deduplicated before traversal and pattern accounting');
+const patterns = await settle(glob.glob(Array.from({ length: 257 }, (_, index) => root + '/missing-' + index)), 'pattern bound');
+check(!patterns.ok && patterns.error.code === 'ERR_FS_GLOB_LIMIT', 'distinct-pattern bounds prevent unbounded repeated scans');
+return checks;
+",
+            5,
+        );
+    }
+
+    #[test]
+    fn pijs_glob_discovers_unseen_host_files_and_merges_virtual_overlays() {
+        futures::executor::block_on(async {
+            let workspace = tempfile::tempdir().expect("glob workspace");
+            let root = crate::extensions::safe_canonicalize(workspace.path());
+            std::fs::create_dir_all(root.join("src/nested")).expect("create source tree");
+            std::fs::create_dir_all(root.join("notes")).expect("create notes");
+            std::fs::create_dir_all(root.join("foreign")).expect("create foreign root");
+            std::fs::write(root.join("README.md"), "native readme").expect("write readme");
+            std::fs::write(root.join("src/main.rs"), "native main").expect("write native main");
+            std::fs::write(root.join("src/nested/lib.rs"), "native library")
+                .expect("write nested library");
+            std::fs::write(root.join("notes/plan.md"), "native plan").expect("write native plan");
+            std::fs::write(root.join("foreign/private.rs"), "foreign private source")
+                .expect("write foreign private file");
+            let clock = Arc::new(DeterministicClock::new(0));
+            let config = PiJsRuntimeConfig {
+                cwd: root.display().to_string(),
+                ..PiJsRuntimeConfig::default()
+            };
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy_for_extension(
+                Arc::clone(&clock),
+                config,
+                None,
+                "ext.glob.discovery".to_string(),
+            )
+            .await
+            .expect("create native glob runtime");
+            runtime.register_foreign_extension_root_boundary(&root.join("foreign"), "ext.foreign");
+            runtime
+                .eval(
+                    r"
+globalThis.globHostDiscovery = { done: false };
+(async () => {
+    const glob = await import('glob');
+    const checks = [];
+    const check = (condition, label) => { if (!condition) throw new Error(label); checks.push(label); };
+    const same = (actual, wanted) => JSON.stringify(actual) === JSON.stringify(wanted);
+    const expected = ['src/main.rs', 'src/nested/lib.rs'];
+    check(same(glob.globSync('src/**/*.rs', { nodir: true }), expected), 'previously untouched native descendants are discoverable');
+    check(same(glob.globSync('src/*.rs'), ['src/main.rs']), 'native shallow patterns do not include deeper files');
+    check(same(glob.globSync('README.md'), ['README.md']), 'literal native files are found without a virtual cache');
+    check(same(await glob.glob('**/*.md', { nodir: true }), ['README.md', 'notes/plan.md']), 'promise glob discovers native files across branches');
+    check(same(new glob.Glob('src/**/*.rs', { nodir: true }).found, expected), 'Glob constructor reaches native files');
+    const callback = await new Promise((resolve, reject) => glob.glob('src/**/*.rs', { nodir: true },
+        (error, paths) => error ? reject(error) : resolve(paths)));
+    check(same(callback, expected), 'callback glob reaches native files');
+    const fs = await import('node:fs');
+    fs.writeFileSync(process.cwd() + '/src/virtual.rs', 'virtual addition');
+    fs.writeFileSync(process.cwd() + '/src/main.rs', 'virtual replacement');
+    const mixed = ['src/main.rs', 'src/nested/lib.rs', 'src/virtual.rs'];
+    check(same(glob.globSync('src/**/*.rs', { nodir: true }), mixed), 'native and virtual files merge without duplicate shadowed paths');
+    check(same(glob.globSync('**/*.rs', { nodir: true }), mixed), 'foreign extension roots remain invisible to wildcard discovery');
+    check(same(glob.globSync('*.rs', { cwd: process.cwd() + '/src', nodir: true }), ['main.rs', 'virtual.rs']), 'cwd narrows native discovery');
+    check(same(glob.globSync('src/**/*.rs', { absolute: true, nodir: true }), mixed.map(path => process.cwd().replace(/\\/g, '/') + '/' + path)),
+        'native absolute output retains the selected workspace');
+    globalThis.globHostDiscovery = { done: true, checks };
+})().catch(error => { globalThis.globHostDiscovery = { done: false, error: String(error) }; });
+",
+                )
+                .await
+                .expect("evaluate native glob discovery");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "globHostDiscovery").await;
+            assert_eq!(result["done"], json!(true), "{result}");
+            assert_eq!(result["checks"].as_array().map(Vec::len), Some(10), "{result}");
+            assert_eq!(
+                std::fs::read_to_string(root.join("src/main.rs")).expect("read host source"),
+                "native main",
+                "glob discovery and virtual replacement must not alter native source files"
+            );
+        });
+    }
+
+    #[test]
     fn pijs_calculate_cost_updates_usage() {
         futures::executor::block_on(async {
             let clock = Arc::new(DeterministicClock::new(0));
@@ -51608,6 +52403,155 @@ return checks;
     }
 
     #[test]
+    fn pijs_readable_pipe_keeps_shared_destinations_open_across_sources() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
+                .await
+                .expect("create runtime");
+            runtime
+                .eval(
+                    r#"
+globalThis.sharedPipeDestination = { done: false, checks: 0 };
+(async () => {
+    const { Readable, Writable, promises } = await import('node:stream');
+    const result = globalThis.sharedPipeDestination;
+    const check = (condition, message) => {
+        if (!condition) throw new Error(message);
+        result.checks++;
+    };
+    const settle = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
+    const chunks = [], pending = [], errors = [];
+    let finals = 0, destroys = 0;
+    const destination = new Writable({
+        highWaterMark: 1,
+        write(chunk, encoding, done) { chunks.push(String(chunk)); pending.push(done); },
+        final(done) { finals++; done(); },
+        destroy(error, done) { destroys++; done(error); },
+    });
+    const onError = error => errors.push(error);
+    destination.on('error', onError);
+    const first = new Readable();
+    check(first.pipe(destination, { end: false }) === destination, 'pipe returns the shared destination');
+    first.push('one');
+    first.push('two');
+    first.push(null);
+    await settle();
+    check(chunks.join('|') === 'one' && pending.length === 1 && !first.readableEnded,
+        'shared destination still applies backpressure');
+    pending.shift()();
+    await settle();
+    check(chunks.join('|') === 'one|two' && first.readableEnded && pending.length === 1,
+        'source EOF may precede its final write callback');
+    check(!destination.writableEnded && !destination.destroyed && finals === 0 && destroys === 0,
+        'source EOF must not end or destroy a borrowed destination');
+    check(first._pipeConnections.size === 0 && first._pipeBlocked.size === 0 &&
+        destination.listenerCount('drain') === 0 && destination.listenerCount('finish') === 0 &&
+        destination.listenerCount('close') === 0 && destination.listeners('error')[0] === onError &&
+        destination.listenerCount('error') === 1, 'EOF releases only the pipe observers');
+    pending.shift()();
+    await settle();
+    const second = Readable.from(['three']);
+    second.pipe(destination, { end: false });
+    await settle();
+    check(chunks.join('|') === 'one|two|three' && pending.length === 1,
+        'a second source can write through the same destination');
+    pending.shift()();
+    await settle();
+    check(second.readableEnded && !destination.writableEnded && !destination.destroyed,
+        'second EOF leaves the writer usable');
+    const finished = promises.finished(destination);
+    destination.end('tail');
+    await settle();
+    check(chunks.join('|') === 'one|two|three|tail' && finals === 0 && !destination.writableFinished,
+        'the owner can append a tail and finish waits for that write');
+    pending.shift()();
+    await finished;
+    check(finals === 1 && destroys === 1 && destination.closed && errors.length === 0,
+        'only the explicit owner end finalizes the destination once');
+    result.done = true;
+})().catch(error => { globalThis.sharedPipeDestination.error = String(error); });
+"#,
+                )
+                .await
+                .expect("exercise borrowed writable lifetime");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "sharedPipeDestination").await;
+            assert_eq!(result, json!({"done": true, "checks": 9}));
+        });
+    }
+
+    #[test]
+    fn pijs_readable_pipe_end_policy_is_local_and_preserves_failures() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
+                .await
+                .expect("create runtime");
+            runtime
+                .eval(
+                    r#"
+globalThis.pipeEndPolicy = { done: false, checks: 0 };
+(async () => {
+    const { Readable, Writable } = await import('node:stream');
+    const result = globalThis.pipeEndPolicy;
+    const check = (condition, message) => {
+        if (!condition) throw new Error(message);
+        result.checks++;
+    };
+    const settle = async () => { for (let i = 0; i < 40; i++) await Promise.resolve(); };
+    const source = new Readable();
+    const kept = [], ended = [];
+    const shared = new Writable({ write(chunk, encoding, done) { kept.push(String(chunk)); done(); } });
+    const owned = new Writable({ write(chunk, encoding, done) { ended.push(String(chunk)); done(); } });
+    source.pipe(shared, { end: false });
+    source.pipe(owned);
+    source.push('both');
+    source.push(null);
+    await settle();
+    check(kept.join('') === 'both' && ended.join('') === 'both', 'both destinations receive the bytes');
+    check(!shared.writableEnded && !shared.destroyed && owned.writableFinished && owned.closed,
+        'one borrowed destination must not change another connection end policy');
+    check(source._pipeConnections.size === 0 && shared.eventNames().length === 0,
+        'both completed connections release their observers');
+    shared.end();
+    await settle();
+
+    const failed = new Readable();
+    const sink = new Writable();
+    const errors = [];
+    sink.on('error', error => errors.push(error));
+    failed.pipe(sink, { end: false });
+    const reason = new Error('producer failed');
+    failed.destroy(reason);
+    await settle();
+    check(sink.closed && errors.length === 1 && errors[0] === reason,
+        'end false must not hide an existing producer failure');
+    check(failed._pipeConnections.size === 0 && sink.listenerCount('drain') === 0,
+        'failure releases the borrowed connection');
+
+    const empty = new Readable();
+    empty.push(null);
+    await settle();
+    const late = new Writable();
+    empty.pipe(late, { end: false });
+    await settle();
+    check(!late.writableEnded && !late.destroyed && late.eventNames().length === 0,
+        'attaching to an already-ended source preserves destination ownership');
+    late.end();
+    result.done = true;
+})().catch(error => { globalThis.pipeEndPolicy.error = String(error); });
+"#,
+                )
+                .await
+                .expect("exercise per-connection pipe end policy");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "pipeEndPolicy").await;
+            assert_eq!(result, json!({"done": true, "checks": 6}));
+        });
+    }
+
+    #[test]
     fn pijs_readable_flowing_delivery_releases_bytes_and_respects_pipe_backpressure() {
         futures::executor::block_on(async {
             let clock = Arc::new(DeterministicClock::new(0));
@@ -52628,6 +53572,70 @@ for (const event of ['error', 'close']) {
 return checks;
 ",
             6,
+        );
+    }
+
+    #[test]
+    fn pijs_writable_to_web_duplex_close_preserves_readable_ownership() {
+        assert_web_stream_fixture(
+            r"
+const { Duplex, PassThrough, Writable } = await import('node:stream');
+for (const buffered of [false, true]) {
+    let destroys = 0;
+    const destroy = (_error, callback) => { destroys++; callback(null); };
+    const duplex = buffered ? new PassThrough({ destroy }) : new Duplex({
+        read() {}, write(_chunk, _encoding, callback) { callback(null); }, destroy,
+    });
+    const writer = Writable.toWeb(duplex).getWriter();
+    writer.closed.catch(() => {});
+    await success(writer.write('request'), 'write before independent readable completion');
+    await success(writer.close(), 'close only the writable half of a Duplex');
+    check(duplex.writableFinished && !duplex.readableEnded && !duplex.destroyed,
+        'Web close completes without destroying an open or buffered readable half');
+    check(duplex.listenerCount('error') === 0 && duplex.listenerCount('drain') === 0 &&
+        duplex.listenerCount('close') === 0, 'completed writable adapter retires its own observers');
+    if (!buffered) duplex.push('response');
+    check(String(duplex.read()) === (buffered ? 'request' : 'response'),
+        'the caller can consume the independent readable half after writer.close');
+    if (!buffered) duplex.push(null);
+    await tick();
+    check(duplex.readableEnded && duplex.closed && destroys === 1,
+        'the readable owner triggers exactly one cleanup after it consumes EOF');
+    writer.releaseLock();
+}
+for (const alreadyDestroying of [false, true]) for (const failCleanup of [false, true]) {
+    let finishDestroy, destroys = 0, outcome = 'pending';
+    const duplex = new Duplex({
+        read() {},
+        destroy(_error, callback) { destroys++; finishDestroy = callback; },
+    });
+    if (alreadyDestroying) {
+        duplex.end();
+        await tick();
+        duplex.destroy();
+    } else {
+        duplex.push(null);
+        await tick();
+    }
+    const writer = Writable.toWeb(duplex).getWriter();
+    writer.closed.catch(() => {});
+    const close = writer.close();
+    close.then(() => { outcome = 'closed'; }, () => { outcome = 'failed'; });
+    await tick();
+    check(outcome === 'pending' && destroys === 1 && duplex.destroyed && !duplex.closed,
+        'full completion and prior destruction retain their outstanding cleanup owner');
+    const reason = new Error('Duplex cleanup failed');
+    finishDestroy(failCleanup ? reason : null);
+    const result = await settle(close, 'owned Duplex close');
+    check(failCleanup ? !result.ok && result.error === reason : result.ok,
+        'owned Duplex cleanup reports its actual success or late failure');
+    check(duplex.closed && destroys === 1 && duplex.listenerCount('error') === 0 &&
+        duplex.listenerCount('drain') === 0, 'settled Duplex cleanup releases writable observers');
+    writer.releaseLock();
+}
+return checks;
+",
+            20,
         );
     }
 
@@ -54831,6 +55839,852 @@ globalThis.fsWriteProgress = { done: false };
     }
 
     #[test]
+    fn pijs_fs_copy_file_flags_preserve_destinations_across_apis() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const promised = await import('node:fs/promises');
+check(fs.constants.COPYFILE_EXCL === 1 && fs.constants.COPYFILE_FICLONE === 2 &&
+    fs.constants.COPYFILE_FICLONE_FORCE === 4, 'copy flags are available to extension callers');
+check(fs.promises.constants === fs.constants && promised.constants === fs.constants &&
+    promised.default.constants === fs.constants, 'both promise surfaces share the immutable file constants');
+for (const api of ['sync', 'callback', 'embedded', 'module']) {
+    const copy = (source, destination, mode) => api === 'sync'
+        ? Promise.resolve().then(() => fs.copyFileSync(source, destination, mode))
+        : api === 'callback' ? new Promise((resolve, reject) =>
+            fs.copyFile(source, destination, mode, error => error ? reject(error) : resolve()))
+        : api === 'embedded' ? fs.promises.copyFile(source, destination, mode)
+        : promised.copyFile(source, destination, mode);
+    const root = '/tmp/copy-file-' + api;
+    const source = root + '/source', destination = root + '/existing';
+    const bytes = new Uint8Array([0, 255, 10, 128, 65]);
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(source, bytes);
+    fs.writeFileSync(destination, 'retained caller data');
+    const exclusive = await settle(copy(source, destination, fs.constants.COPYFILE_EXCL), api + ' exclusive copy');
+    check(!exclusive.ok && exclusive.error.code === 'EEXIST' && fs.readFileSync(destination, 'utf8') === 'retained caller data',
+        api + ' exclusive copy refuses to overwrite existing caller data');
+    check(fs.readFileSync(source, 'hex') === '00ff0a8041', api + ' failed copy preserves the source');
+    check(await success(copy(source, root + '/new', fs.constants.COPYFILE_EXCL), api + ' exclusive creation') === undefined &&
+        fs.readFileSync(root + '/new', 'hex') === '00ff0a8041', api + ' exclusive copy creates a missing binary destination');
+    check(await success(copy(source, root + '/clone', fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE),
+        api + ' optional reflink fallback') === undefined && fs.readFileSync(root + '/clone', 'hex') === '00ff0a8041',
+        api + ' optional reflink permits a byte-copy fallback with exclusive creation');
+    check(await success(copy(source, destination), api + ' normal overwrite') === undefined &&
+        fs.readFileSync(destination, 'hex') === '00ff0a8041', api + ' ordinary copying still replaces an existing destination');
+    const target = root + '/link-target', link = root + '/dangling';
+    fs.symlinkSync(target, link);
+    const dangling = await settle(copy(source, link, fs.constants.COPYFILE_EXCL), api + ' dangling destination');
+    check(!dangling.ok && dangling.error.code === 'EEXIST' && fs.lstatSync(link).isSymbolicLink() && !fs.existsSync(target),
+        api + ' exclusive copy refuses a dangling destination link without creating its target');
+    await success(copy(source, link), api + ' normal linked destination');
+    check(fs.lstatSync(link).isSymbolicLink() && fs.readFileSync(target, 'hex') === '00ff0a8041',
+        api + ' ordinary copying retains destination-link behavior');
+    fs.writeFileSync(destination, 'retained caller data');
+    const missing = await settle(copy(root + '/missing', destination), api + ' missing source');
+    check(!missing.ok && missing.error.code === 'ENOENT' && fs.readFileSync(destination, 'utf8') === 'retained caller data',
+        api + ' source-read failure cannot truncate an existing destination');
+    let sourceReads = 0;
+    const observedSource = { toString() { sourceReads++; return source; } };
+    for (const mode of ['1', {}, -1, 8, 0.5]) {
+        const invalid = await settle(copy(observedSource, destination, mode), api + ' invalid copy flag');
+        const code = typeof mode === 'number' ? 'ERR_OUT_OF_RANGE' : 'ERR_INVALID_ARG_TYPE';
+        check(!invalid.ok && invalid.error.code === code && sourceReads === 0 &&
+            fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' invalid flags fail before path access or mutation');
+    }
+    for (const mode of [fs.constants.COPYFILE_FICLONE_FORCE, fs.constants.COPYFILE_FICLONE_FORCE | fs.constants.COPYFILE_EXCL]) {
+        const forced = await settle(copy(observedSource, destination, mode), api + ' forced reflink');
+        check(!forced.ok && forced.error.code === 'ENOTSUP' && sourceReads === 0 &&
+            fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' an unavailable forced reflink cannot fabricate success or overwrite data');
+    }
+}
+return checks;
+",
+            62,
+        );
+    }
+
+    #[test]
+    fn pijs_fs_nonrecursive_cp_preserves_requested_no_overwrite() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const promised = await import('node:fs/promises');
+for (const api of ['embedded', 'module']) {
+    const copy = (source, destination, options) => api === 'embedded'
+        ? fs.promises.cp(source, destination, options) : promised.cp(source, destination, options);
+    const root = '/tmp/cp-file-' + api, source = root + '/source', destination = root + '/existing';
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(source, new Uint8Array([0, 255, 10, 128, 65]));
+    fs.writeFileSync(destination, 'retained caller data');
+    check(await success(copy(source, destination, { force: false }), api + ' skip existing') === undefined &&
+        fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' force false skips an existing destination without replacing it');
+    const exists = await settle(copy(source, destination, { force: false, errorOnExist: true }), api + ' report existing');
+    check(!exists.ok && exists.error.code === 'ERR_FS_CP_EEXIST' && exists.error.cause.code === 'EEXIST' &&
+        fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' errorOnExist reports refusal and retains the underlying cause');
+    const exclusive = await settle(copy(source, destination, { mode: fs.constants.COPYFILE_EXCL }), api + ' explicit exclusive mode');
+    check(!exclusive.ok && exclusive.error.code === 'EEXIST' && fs.readFileSync(destination, 'utf8') === 'retained caller data',
+        api + ' PiJS never discards an explicit no-overwrite copy mode');
+    const explicitSkip = await settle(copy(source, destination, { mode: fs.constants.COPYFILE_EXCL, force: false }), api + ' explicit refusal');
+    check(!explicitSkip.ok && explicitSkip.error.code === 'EEXIST' && fs.readFileSync(destination, 'utf8') === 'retained caller data',
+        api + ' implicit skip behavior cannot hide an explicit exclusive-copy failure');
+    check(await success(copy(source, root + '/new', { force: false }), api + ' create missing') === undefined &&
+        fs.readFileSync(root + '/new', 'hex') === '00ff0a8041', api + ' force false still creates a missing destination');
+    check(await success(copy(source, destination), api + ' default overwrite') === undefined &&
+        fs.readFileSync(destination, 'hex') === '00ff0a8041', api + ' ordinary cp still overwrites by default');
+    check(await success(copy(source, root + '/clone', { force: false, mode: fs.constants.COPYFILE_FICLONE }), api + ' advisory clone') === undefined &&
+        fs.readFileSync(root + '/clone', 'hex') === '00ff0a8041', api + ' cp forwards optional clone mode with atomic creation');
+    fs.writeFileSync(destination, 'retained caller data');
+    const forced = await settle(copy(source, destination, { mode: fs.constants.COPYFILE_FICLONE_FORCE }), api + ' unavailable clone');
+    check(!forced.ok && forced.error.code === 'ENOTSUP' && fs.readFileSync(destination, 'utf8') === 'retained caller data',
+        api + ' cp forwards required clone failure without changing the destination');
+    const missing = await settle(copy(root + '/missing', destination, { force: false }), api + ' unreadable source');
+    check(!missing.ok && missing.error.code === 'ENOENT' && fs.readFileSync(destination, 'utf8') === 'retained caller data',
+        api + ' force false propagates a source failure instead of treating it as an existing destination');
+    let sourceReads = 0;
+    const observedSource = { toString() { sourceReads++; return source; } };
+    for (const mode of ['1', {}, -1, 8, 0.5]) {
+        const invalid = await settle(copy(observedSource, destination, { mode, force: false }), api + ' invalid cp mode');
+        const code = typeof mode === 'number' ? 'ERR_OUT_OF_RANGE' : 'ERR_INVALID_ARG_TYPE';
+        check(!invalid.ok && invalid.error.code === code && sourceReads === 0 &&
+            fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' cp validates mode before combining flag bits');
+    }
+    for (const options of [null, { force: 'false' }, { errorOnExist: 1 }]) {
+        const invalid = await settle(copy(observedSource, destination, options), api + ' invalid cp options');
+        check(!invalid.ok && invalid.error.code === 'ERR_INVALID_ARG_TYPE' && sourceReads === 0 &&
+            fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' invalid cp options cannot start copying');
+    }
+    const recursive = await settle(copy(observedSource, destination, { recursive: 'true' }), api + ' invalid recursion option');
+    check(!recursive.ok && recursive.error.code === 'ERR_INVALID_ARG_TYPE' && sourceReads === 0 &&
+        fs.readFileSync(destination, 'utf8') === 'retained caller data', api + ' invalid recursion fails before path access or mutation');
+}
+return checks;
+",
+            36,
+        );
+    }
+
+    #[test]
+    fn pijs_fs_recursive_readdir_discovers_trees_across_all_api_forms() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const promised = await import('node:fs/promises');
+const root = '/tmp/recursive-enumeration';
+fs.mkdirSync(root + '/nested/deep/empty', { recursive: true });
+fs.writeFileSync(root + '/alpha', 'a');
+fs.writeFileSync(root + '/nested/bytes', 'b');
+fs.writeFileSync(root + '/nested/deep/value', 'c');
+fs.symlinkSync('..', root + '/nested/back');
+fs.symlinkSync('nested', root + '/linked');
+const expected = ['alpha', 'linked', 'nested', 'nested/back', 'nested/bytes', 'nested/deep', 'nested/deep/empty', 'nested/deep/value'];
+for (const api of ['sync', 'callback', 'embedded', 'module']) {
+    const read = options => api === 'sync' ? Promise.resolve().then(() => fs.readdirSync(root, options))
+        : api === 'callback' ? new Promise((resolve, reject) => fs.readdir(root, options, (error, entries) => error ? reject(error) : resolve(entries)))
+        : (api === 'embedded' ? fs.promises.readdir : promised.readdir)(root, options);
+    const names = (await success(read({ recursive: true }), api + ' recursive names')).map(name => name.replace(/\\/g, '/'));
+    check(JSON.stringify(names.slice().sort()) === JSON.stringify(expected), api + ' lists nested files, links, directories and empty directories');
+    check(!names.some(name => name.startsWith('linked/') || name.startsWith('nested/back/')), api + ' does not descend child directory symlinks or cycles');
+    const entries = await success(read({ recursive: true, withFileTypes: true }), api + ' recursive dirents');
+    check(entries.length === expected.length && entries.every(entry => typeof entry.parentPath === 'string'), api + ' returns parent paths for every Dirent');
+    const deep = entries.find(entry => entry.name === 'value');
+    check(deep?.parentPath.replace(/\\/g, '/') === root + '/nested/deep' && deep.isFile() && !deep.isDirectory() && !deep.isSymbolicLink(), api + ' nested Dirent can reconstruct its file path');
+    const link = entries.find(entry => entry.name === 'back');
+    check(link?.isSymbolicLink() && !link.isDirectory() && !link.isFIFO() && !link.isSocket(), api + ' Dirent link identity is preserved');
+    const buffers = await success(read({ recursive: true, encoding: 'buffer' }), api + ' encoded names');
+    check(buffers.every(Buffer.isBuffer) && JSON.stringify(buffers.map(value => value.toString().replace(/\\/g, '/')).sort()) === JSON.stringify(expected),
+        api + ' buffer names retain full relative paths');
+    const encoded = await success(read({ recursive: true, withFileTypes: true, encoding: 'buffer' }), api + ' encoded dirents');
+    check(encoded.every(entry => Buffer.isBuffer(entry.name) && typeof entry.parentPath === 'string'), api + ' buffer Dirents retain string parent paths');
+    const shallow = await success(read({ recursive: false }), api + ' shallow control');
+    check(shallow.join(',') === 'alpha,linked,nested', api + ' explicit shallow enumeration stays shallow');
+}
+const relativeRoot = 'relative-discovery';
+fs.mkdirSync(relativeRoot + '/child', { recursive: true });
+fs.writeFileSync(relativeRoot + '/child/file', 'relative');
+const relativeEntries = fs.readdirSync(relativeRoot, { recursive: true, withFileTypes: true });
+check(relativeEntries.find(entry => entry.name === 'file')?.parentPath.replace(/\\/g, '/') === relativeRoot + '/child', 'relative input retains a usable relative Dirent parent path');
+let accesses = 0;
+const observed = { toString() { accesses++; return root; } };
+for (const options of [{ recursive: 'true' }, { recursive: true, encoding: 'unknown' }, { recursive: true, encoding: 7 }]) {
+    let error;
+    try { fs.readdirSync(observed, options); } catch (caught) { error = caught; }
+    check(!!error && accesses === 0, 'invalid recursive options fail before source access');
+}
+let wrongType;
+try { fs.readdirSync(root + '/alpha', { recursive: true }); } catch (error) { wrongType = error; }
+check(wrongType?.code === 'ENOTDIR', 'recursive directory reads report a file root as ENOTDIR');
+return checks;
+",
+            37,
+        );
+    }
+
+    #[test]
+    fn pijs_fs_recursive_readdir_enforces_bounded_traversal() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const root = '/tmp/enumeration-bounds';
+fs.mkdirSync(root + '/deep', { recursive: true });
+let path = root + '/deep';
+for (let i = 0; i < 65; i++) { path += '/level'; fs.mkdirSync(path); }
+let depth;
+try { fs.readdirSync(root + '/deep', { recursive: true }); } catch (error) { depth = error; }
+check(depth?.code === 'ERR_FS_READDIR_LIMIT', 'deep traversal fails at a deterministic depth bound');
+fs.mkdirSync(root + '/wide');
+for (let i = 0; i < 4097; i++) fs.writeFileSync(root + '/wide/entry-' + i, 'x');
+let width;
+try { fs.readdirSync(root + '/wide', { recursive: true }); } catch (error) { width = error; }
+check(width?.code === 'ERR_FS_READDIR_LIMIT', 'large directory traversal fails before returning a partial list');
+check(fs.readFileSync(root + '/wide/entry-4096', 'utf8') === 'x', 'bounded reads preserve all source data');
+return checks;
+",
+            3,
+        );
+    }
+
+    #[test]
+    fn pijs_fs_recursive_readdir_merges_real_host_entries_without_crossing_foreign_roots() {
+        futures::executor::block_on(async {
+            let workspace = tempfile::tempdir().expect("workspace");
+            let root = crate::extensions::safe_canonicalize(workspace.path());
+            std::fs::create_dir_all(root.join("scan/nested/empty")).expect("nested host directories");
+            std::fs::create_dir_all(root.join("scan/private")).expect("foreign directory");
+            std::fs::write(root.join("scan/alpha"), b"alpha").expect("host root file");
+            std::fs::write(root.join("scan/nested/data"), [0_u8, 255, 65])
+                .expect("host nested binary");
+            std::fs::write(root.join("scan/private/secret"), b"foreign data")
+                .expect("foreign file");
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink("nested", root.join("scan/alias"))
+                    .expect("host directory symlink");
+                std::os::unix::fs::symlink("..", root.join("scan/nested/back"))
+                    .expect("host symlink cycle");
+                std::os::unix::fs::symlink("scan", root.join("scan-alias"))
+                    .expect("explicit root alias");
+            }
+            let clock = Arc::new(DeterministicClock::new(0));
+            let config = PiJsRuntimeConfig {
+                cwd: root.display().to_string(),
+                ..PiJsRuntimeConfig::default()
+            };
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy_for_extension(
+                Arc::clone(&clock),
+                config,
+                None,
+                "ext.enumeration".to_string(),
+            )
+            .await
+            .expect("create enumeration runtime");
+            runtime
+                .add_persistent_storage_root(root.join("scan/private"), "ext.other")
+                .expect("register foreign subtree");
+            runtime
+                .eval(
+                    r"
+globalThis.hostEnumeration = { done: false };
+(async () => {
+    const fs = await import('node:fs');
+    const promised = await import('node:fs/promises');
+    fs.writeFileSync('scan/overlay-only', 'overlay');
+    const names = (await promised.readdir('scan', { recursive: true })).map(name => name.replace(/\\/g, '/')).sort();
+    const dirents = fs.readdirSync('scan', { recursive: true, withFileTypes: true });
+    const data = dirents.find(entry => entry.name === 'data');
+    const reconstructed = data && fs.readFileSync(data.parentPath + '/' + data.name, 'hex');
+    const encoded = fs.readdirSync('scan', { recursive: true, encoding: 'buffer' });
+    let denied, missingCode, fileCode;
+    try { await promised.readdir('scan/private', { recursive: true }); }
+    catch (error) { denied = String(error).includes('denied'); }
+    try { await promised.readdir('scan/missing', { recursive: true }); }
+    catch (error) { missingCode = error.code; }
+    try { await promised.readdir('scan/alpha', { recursive: true }); }
+    catch (error) { fileCode = error.code; }
+    const empty = await promised.readdir('scan/nested/empty', { recursive: true });
+    globalThis.hostEnumeration = { done: true, names, reconstructed, denied, missingCode, fileCode, empty,
+        encoded: encoded.every(Buffer.isBuffer), parent: data && data.parentPath.replace(/\\/g, '/'),
+        overlay: fs.readFileSync('scan/overlay-only', 'utf8'),
+        internalPaths: dirents.some(entry => entry.parentPath.includes('__pi_extension_tmp')) };
+})().catch(error => { globalThis.hostEnumeration.error = String(error); });
+",
+                )
+                .await
+                .expect("enumerate host and overlay trees");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "hostEnumeration").await;
+            assert_eq!(result["done"], json!(true), "{result}");
+            let names = result["names"].as_array().expect("enumeration names");
+            for name in ["alpha", "nested", "nested/data", "nested/empty", "overlay-only"] {
+                assert!(names.contains(&json!(name)), "missing {name}: {result}");
+            }
+            assert!(
+                names
+                    .iter()
+                    .all(|name| !name.as_str().expect("name").contains("private")),
+                "foreign subtree remains private: {result}"
+            );
+            assert_eq!(result["reconstructed"], json!("00ff41"));
+            assert_eq!(result["parent"], json!("scan/nested"));
+            assert_eq!(result["overlay"], json!("overlay"));
+            assert_eq!(result["encoded"], json!(true));
+            assert_eq!(result["denied"], json!(true));
+            assert_eq!(result["missingCode"], json!("ENOENT"));
+            assert_eq!(result["fileCode"], json!("ENOTDIR"));
+            assert_eq!(result["empty"], json!([]));
+            assert_eq!(result["internalPaths"], json!(false));
+            assert!(!root.join("scan/overlay-only").exists());
+            #[cfg(unix)]
+            {
+                assert!(names.contains(&json!("alias")));
+                assert!(names.contains(&json!("nested/back")));
+                assert_eq!(names.len(), 7, "directory symlink children are not traversed");
+                runtime
+                    .eval(
+                        r"
+(async () => {
+    const fs = await import('node:fs');
+    globalThis.hostRootAlias = await fs.promises.readdir('scan-alias', { recursive: true });
+})().catch(error => { globalThis.hostRootAlias = { error: String(error) }; });
+",
+                    )
+                    .await
+                    .expect("enumerate explicit root symlink");
+                drain_until_idle(&runtime, &clock).await;
+                let alias = get_global_json(&runtime, "hostRootAlias").await;
+                assert!(
+                    alias
+                        .as_array()
+                        .is_some_and(|names| names.contains(&json!("nested/data"))),
+                    "explicit admitted root symlink is followed: {alias}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn pijs_fs_recursive_cp_copies_filtered_trees_and_preserves_skipped_data() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const promised = await import('node:fs/promises');
+for (const api of ['embedded', 'module']) {
+    const copy = (source, destination, options) =>
+        (api === 'embedded' ? fs.promises.cp : promised.cp)(source, destination, options);
+    const root = '/tmp/recursive-copy-' + api, source = root + '/source', destination = root + '/destination';
+    fs.mkdirSync(source + '/nested/empty', { recursive: true });
+    fs.mkdirSync(source + '/excluded', { recursive: true });
+    fs.writeFileSync(source + '/existing', 'source replacement');
+    fs.writeFileSync(source + '/nested/data', new Uint8Array([0, 255, 128, 65]));
+    fs.writeFileSync(source + '/excluded/secret', 'filtered out');
+    fs.utimesSync(source + '/nested/data', 100, 200);
+    fs.mkdirSync(destination, { recursive: true });
+    fs.writeFileSync(destination + '/existing', 'keep destination');
+    fs.utimesSync(destination + '/existing', 300, 400);
+    fs.writeFileSync(destination + '/unrelated', 'keep unrelated');
+    const seen = [];
+    const result = await success(copy(source, destination, { recursive: true, force: false, preserveTimestamps: true,
+        async filter(from, to) { await tick(2); seen.push([from, to]); return !from.endsWith('/excluded'); },
+    }), api + ' directory copy');
+    check(result === undefined, api + ' recursive copy resolves without a fabricated result');
+    check(fs.readFileSync(destination + '/nested/data', 'hex') === '00ff8041', api + ' nested binary bytes are copied');
+    check(fs.statSync(destination + '/nested/empty').isDirectory(), api + ' empty directories are copied');
+    check(!fs.existsSync(destination + '/excluded') && !seen.some(([from]) => from.endsWith('/secret')),
+        api + ' excluding a directory prunes traversal and creation');
+    check(seen.every(([from, to]) => to === destination + from.slice(source.length)) && seen[0][0] === source,
+        api + ' async filters receive paired root and nested paths');
+    const retained = fs.statSync(destination + '/existing');
+    check(retained.atimeMs === 300000 && retained.mtimeMs === 400000 &&
+        fs.readFileSync(destination + '/existing', 'utf8') === 'keep destination', api + ' force false preserves existing bytes and timestamps');
+    const copied = fs.statSync(destination + '/nested/data');
+    check(copied.mtimeMs === 200000, api + ' copied file timestamps are preserved');
+    check(fs.readFileSync(destination + '/unrelated', 'utf8') === 'keep unrelated', api + ' existing directories merge without deleting unrelated data');
+    await success(copy(source + '/existing', destination + '/existing', { recursive: true }), api + ' recursive option on file');
+    check(fs.readFileSync(destination + '/existing', 'utf8') === 'source replacement', api + ' recursive option also supports regular files');
+    const filtered = root + '/filtered';
+    await success(copy(source, filtered, { recursive: true, filter: async () => false }), api + ' rejected root');
+    check(!fs.existsSync(filtered), api + ' rejected root creates nothing');
+}
+return checks;
+",
+            20,
+        );
+    }
+
+    #[test]
+    fn pijs_fs_recursive_cp_handles_links_and_rejects_overlap_before_writes() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const root = '/tmp/copy-links', source = root + '/source';
+fs.mkdirSync(source + '/nested', { recursive: true });
+fs.writeFileSync(source + '/data', 'source bytes');
+fs.writeFileSync(source + '/nested/value', 'nested bytes');
+fs.symlinkSync('data', source + '/relative');
+fs.symlinkSync('nested', source + '/directory-link');
+await success(fs.promises.cp(source, root + '/verbatim', { recursive: true, verbatimSymlinks: true }), 'verbatim symlinks');
+check(fs.lstatSync(root + '/verbatim/relative').isSymbolicLink() && fs.readlinkSync(root + '/verbatim/relative') === 'data',
+    'verbatim symlinks retain authored targets');
+check(fs.readFileSync(root + '/verbatim/relative', 'utf8') === 'source bytes', 'relative links resolve within the copied tree');
+check(fs.lstatSync(root + '/verbatim/directory-link').isSymbolicLink(), 'default traversal preserves directory links instead of descending');
+await success(fs.promises.cp(source + '/relative', root + '/resolved-link'), 'resolved symlink');
+check(fs.readlinkSync(root + '/resolved-link') === source + '/data', 'ordinary copied relative links retain their source target');
+await success(fs.promises.cp(source, root + '/dereferenced', { recursive: true, dereference: true }), 'dereferenced tree');
+check(fs.lstatSync(root + '/dereferenced/relative').isFile() &&
+    fs.readFileSync(root + '/dereferenced/relative', 'utf8') === 'source bytes', 'dereference copies linked file data');
+check(fs.lstatSync(root + '/dereferenced/directory-link').isDirectory() &&
+    fs.readFileSync(root + '/dereferenced/directory-link/value', 'utf8') === 'nested bytes', 'dereference traverses admitted directory targets');
+for (const [from, to] of [[source, source], [source, source + '/child'], [source + '/nested', root]]) {
+    const rejected = await settle(fs.promises.cp(from, to, { recursive: true }), 'overlap');
+    check(!rejected.ok && rejected.error.code === 'ERR_FS_CP_EINVAL', 'overlapping source and destination are refused');
+}
+check(!fs.existsSync(source + '/child') && fs.readFileSync(source + '/data', 'utf8') === 'source bytes',
+    'overlap refusal creates no child and preserves source bytes');
+fs.symlinkSync(source, root + '/alias');
+const alias = await settle(fs.promises.cp(source, root + '/alias/child', { recursive: true }), 'parent alias');
+check(!alias.ok && alias.error.code === 'ERR_FS_CP_EINVAL' && !fs.existsSync(source + '/child'),
+    'missing destination beneath an alias cannot hide source containment');
+const sameFile = await settle(fs.promises.cp(source + '/data', source + '/relative', { dereference: true }), 'same target');
+check(!sameFile.ok && fs.readFileSync(source + '/data', 'utf8') === 'source bytes', 'copy to a destination link cannot truncate its source target');
+fs.symlinkSync('..', source + '/nested/cycle');
+const cyclic = await settle(fs.promises.cp(source, root + '/cycle-output', { recursive: true, dereference: true }), 'cycle');
+check(!cyclic.ok && cyclic.error.code === 'ELOOP' && !fs.existsSync(root + '/cycle-output'), 'symlink cycles fail before any destination is created');
+const noRecursive = await settle(fs.promises.cp(source, root + '/no-recursion'), 'missing recursive option');
+check(!noRecursive.ok && noRecursive.error.code === 'ERR_FS_EISDIR' && !fs.existsSync(root + '/no-recursion'),
+    'directory copy requires explicit recursion');
+const changedSource = root + '/changing-source', changedDestination = root + '/changing-destination';
+fs.mkdirSync(changedSource, { recursive: true });
+fs.writeFileSync(changedSource + '/a', 'keep source a');
+fs.writeFileSync(changedSource + '/z', 'keep source z');
+const changed = await settle(fs.promises.cp(changedSource, changedDestination, { recursive: true,
+    async filter(from) {
+        await tick(2);
+        if (from.endsWith('/z')) fs.symlinkSync(changedSource, changedDestination);
+        return true;
+    },
+}), 'filter replaces destination');
+check(!changed.ok && fs.readFileSync(changedSource + '/a', 'utf8') === 'keep source a' &&
+    fs.lstatSync(changedDestination).isSymbolicLink(), 'later async filter cannot redirect earlier planned writes into the source');
+const retain = root + '/retain';
+await success(fs.promises.cp(changedSource, retain, { recursive: true, force: false, preserveTimestamps: true,
+    async filter(from) {
+        await tick(2);
+        if (from.endsWith('/z')) {
+            fs.writeFileSync(retain + '/a', 'created by filter');
+            fs.utimesSync(retain + '/a', 111, 222);
+        }
+        return true;
+    },
+}), 'filter creates skipped destination');
+const retained = fs.statSync(retain + '/a');
+check(retained.atimeMs === 111000 && retained.mtimeMs === 222000 && fs.readFileSync(retain + '/a', 'utf8') === 'created by filter',
+    'later-created force-false destination retains bytes and times');
+check(fs.readFileSync(retain + '/z', 'utf8') === 'keep source z', 'later-created skipped file does not stop independent copies');
+return checks;
+",
+            17,
+        );
+    }
+
+    #[test]
+    fn pijs_fs_recursive_cp_preflights_limits_and_filter_failures() {
+        assert_web_stream_fixture(
+            r"
+const fs = await import('node:fs');
+const root = '/tmp/copy-bounds', source = root + '/source';
+fs.mkdirSync(source, { recursive: true });
+fs.writeFileSync(source + '/a', 'preserve source');
+fs.writeFileSync(source + '/z', 'last source');
+const reason = new Error('filter refused');
+const filtered = await settle(fs.promises.cp(source, root + '/failed-filter', { recursive: true,
+    async filter(from) { await tick(2); if (from.endsWith('/z')) throw reason; return true; },
+}), 'filter rejection');
+check(!filtered.ok && filtered.error === reason && !fs.existsSync(root + '/failed-filter'), 'filter failure retains its identity and creates no partial tree');
+let pathReads = 0;
+const observed = { toString() { pathReads++; return source; } };
+for (const options of [{ recursive: 1 }, { dereference: 'false' }, { preserveTimestamps: 1 }, { verbatimSymlinks: 0 }, { filter: true }]) {
+    const rejected = await settle(fs.promises.cp(observed, root + '/invalid', options), 'invalid options');
+    check(!rejected.ok && rejected.error.code === 'ERR_INVALID_ARG_TYPE' && pathReads === 0 && !fs.existsSync(root + '/invalid'),
+        'invalid copy options reject before any path access');
+}
+fs.mkdirSync(root + '/deep', { recursive: true });
+let deep = root + '/deep';
+for (let i = 0; i < 65; i++) { deep += '/d'; fs.mkdirSync(deep); }
+const depth = await settle(fs.promises.cp(root + '/deep', root + '/depth-output', { recursive: true }), 'depth bound');
+check(!depth.ok && depth.error.code === 'ERR_FS_CP_LIMIT' && !fs.existsSync(root + '/depth-output'),
+    'deep trees hit a deterministic bound without recursive stack overflow or partial output');
+fs.mkdirSync(root + '/wide');
+for (let i = 0; i < 4097; i++) fs.writeFileSync(root + '/wide/file-' + i, 'x');
+const width = await settle(fs.promises.cp(root + '/wide', root + '/width-output', { recursive: true }), 'directory bound');
+check(!width.ok && width.error.code === 'ERR_FS_CP_LIMIT' && !fs.existsSync(root + '/width-output'),
+    'wide directory scans stop at their bound before creating output');
+return checks;
+",
+            8,
+        );
+    }
+
+    #[test]
+    fn pijs_fs_recursive_cp_refuses_changed_owner_and_reset_generations() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
+                .await
+                .expect("create copy scope runtime");
+            let script = r#"
+globalThis.copyScope = { done: false };
+(async () => {
+    const fs = await import('node:fs');
+    const result = {};
+    const tick = async () => { for (let i = 0; i < 96; i++) await Promise.resolve(); };
+    __pi_begin_extension(__pi_test_secret, 'ext.copy.a');
+    fs.mkdirSync('/tmp/copy-scope-source');
+    fs.writeFileSync('/tmp/copy-scope-source/data', 'original');
+    await fs.promises.cp('/tmp/copy-scope-source', '/tmp/copy-scope-success', {
+        recursive: true, filter: async () => { await tick(); return true; },
+    });
+    result.successData = fs.readFileSync('/tmp/copy-scope-success/data', 'utf8');
+    __pi_end_extension(__pi_test_secret);
+    await tick();
+
+    __pi_begin_extension(__pi_test_secret, 'ext.copy.a');
+    let releasePromise;
+    fs.promises.cp('/tmp/copy-scope-source', '/tmp/copy-scope-denied', {
+        recursive: true, filter: () => new Promise(resolve => { releasePromise = resolve; }),
+    }).then(() => { result.promiseCode = 'unexpected success'; }, error => { result.promiseCode = error.code; });
+    __pi_end_extension(__pi_test_secret);
+    __pi_begin_extension(__pi_test_secret, 'ext.copy.b');
+    releasePromise(true);
+    await tick();
+    result.foreignRestored = __pi_get_current_extension_id() === 'ext.copy.b';
+    __pi_end_extension(__pi_test_secret);
+    __pi_begin_extension(__pi_test_secret, 'ext.copy.a');
+    result.noForeignMutation = !fs.existsSync('/tmp/copy-scope-denied');
+    result.source = fs.readFileSync('/tmp/copy-scope-source/data', 'utf8');
+
+    let pathReads = 0;
+    await fs.promises.cp({ toString() { pathReads++; return '/tmp/copy-scope-source'; } }, '/tmp/copy-scope-getter', {
+        get recursive() {
+            __pi_end_extension(__pi_test_secret);
+            __pi_begin_extension(__pi_test_secret, 'ext.copy.b');
+            return true;
+        },
+    }).then(() => { result.getterCode = 'unexpected success'; }, error => { result.getterCode = error.code; });
+    result.getterPathReads = pathReads;
+    __pi_end_extension(__pi_test_secret);
+    __pi_begin_extension(__pi_test_secret, 'ext.copy.a');
+    result.noGetterMutation = !fs.existsSync('/tmp/copy-scope-getter');
+
+    let releaseResetPromise;
+    fs.promises.cp('/tmp/copy-scope-source', '/tmp/copy-scope-reset', {
+        recursive: true, filter: () => new Promise(resolve => { releaseResetPromise = resolve; }),
+    }).then(() => { result.resetCode = 'unexpected success'; }, error => { result.resetCode = error.code; });
+    __pi_vfs_api.reset(__pi_test_secret);
+    releaseResetPromise(true);
+    await tick();
+    result.noResurrection = !fs.existsSync('/tmp/copy-scope-reset');
+    __pi_end_extension(__pi_test_secret);
+    globalThis.copyScope = { ...result, done: true };
+})().catch(error => { globalThis.copyScope.error = String(error); });
+"#;
+            runtime
+                .eval(&privileged_test_script(&runtime, script))
+                .await
+                .expect("evaluate copy scope and reset fixture");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "copyScope").await;
+            assert_eq!(result["done"], json!(true), "{result}");
+            for key in [
+                "foreignRestored",
+                "noForeignMutation",
+                "noGetterMutation",
+                "noResurrection",
+            ] {
+                assert_eq!(result[key], json!(true), "{key}: {result}");
+            }
+            for key in ["promiseCode", "getterCode", "resetCode"] {
+                assert_eq!(result[key], json!("EACCES"), "{key}: {result}");
+            }
+            assert_eq!(result["getterPathReads"], json!(0), "{result}");
+            assert_eq!(result["successData"], json!("original"));
+            assert_eq!(result["source"], json!("original"));
+        });
+    }
+
+    #[test]
+    fn pijs_fs_recursive_cp_persists_complete_filtered_trees_through_host_storage() {
+        futures::executor::block_on(async {
+            let workspace = tempfile::tempdir().expect("workspace");
+            let root = crate::extensions::safe_canonicalize(workspace.path());
+            let data = root.join("data");
+            let foreign = root.join("foreign");
+            let bytes = [0_u8, 255, 10, 128, 65];
+            std::fs::create_dir_all(root.join("source/nested/empty")).expect("source directories");
+            std::fs::write(root.join("source/nested/payload.bin"), bytes).expect("binary source");
+            std::fs::write(root.join("source/keep.txt"), b"new source content")
+                .expect("source file");
+            std::fs::write(root.join("source/skip.txt"), b"filtered content")
+                .expect("filtered file");
+            std::fs::create_dir_all(&data).expect("persistent storage root");
+            std::fs::create_dir_all(&foreign).expect("foreign storage root");
+            for api in ["embedded", "module"] {
+                std::fs::create_dir_all(data.join(api)).expect("destination directory");
+                std::fs::write(data.join(api).join("keep.txt"), b"retained destination")
+                    .expect("existing destination");
+            }
+            let clock = Arc::new(DeterministicClock::new(0));
+            let config = PiJsRuntimeConfig {
+                cwd: root.display().to_string(),
+                ..PiJsRuntimeConfig::default()
+            };
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy_for_extension(
+                Arc::clone(&clock),
+                config,
+                None,
+                "ext.recursive-copy".to_string(),
+            )
+            .await
+            .expect("create owner runtime");
+            runtime
+                .add_persistent_storage_root(data.clone(), "ext.recursive-copy")
+                .expect("grant persistent destination");
+            runtime
+                .add_persistent_storage_root(foreign.clone(), "ext.other")
+                .expect("register foreign ownership boundary");
+            runtime
+                .eval(
+                    r"
+globalThis.persistentRecursiveCopy = { done: false };
+(async () => {
+    const fs = await import('node:fs');
+    const promised = await import('node:fs/promises');
+    const copied = [];
+    let filters = 0;
+    for (const api of ['embedded', 'module']) {
+        const options = { recursive: true, force: false, async filter(source) {
+            await Promise.resolve();
+            filters++;
+            return !source.endsWith('/skip.txt');
+        } };
+        const destination = 'data/' + api;
+        const value = api === 'embedded' ? await fs.promises.cp('source', destination, options)
+            : await promised.cp('source', destination, options);
+        copied.push({ api, returnedUndefined: value === undefined });
+    }
+    let timestampCode, denied;
+    try { await promised.cp('source', 'data/timestamps', { recursive: true, preserveTimestamps: true }); }
+    catch (error) { timestampCode = error.code; }
+    try { await promised.cp('source', 'foreign/denied', { recursive: true }); }
+    catch (error) { denied = String(error).includes('denied'); }
+    globalThis.persistentRecursiveCopy = { done: true, copied, filters, timestampCode, denied };
+})().catch(error => { globalThis.persistentRecursiveCopy.error = String(error); });
+",
+                )
+                .await
+                .expect("exercise recursive persistent copies");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "persistentRecursiveCopy").await;
+            assert_eq!(result["done"], json!(true), "{result}");
+            assert_eq!(
+                result["timestampCode"],
+                json!("ERR_PI_SHIM_UNSUPPORTED_OPERATION")
+            );
+            assert_eq!(result["denied"], json!(true), "{result}");
+            assert_eq!(
+                result["filters"],
+                json!(12),
+                "every visible entry reaches the async filter"
+            );
+            for (index, api) in ["embedded", "module"].into_iter().enumerate() {
+                assert_eq!(
+                    result["copied"][index],
+                    json!({ "api": api, "returnedUndefined": true })
+                );
+                let destination = data.join(api);
+                assert_eq!(
+                    std::fs::read(destination.join("nested/payload.bin")).expect("host binary"),
+                    bytes
+                );
+                assert_eq!(
+                    std::fs::read(destination.join("keep.txt")).expect("retained host file"),
+                    b"retained destination"
+                );
+                assert!(
+                    destination.join("nested/empty").is_dir(),
+                    "empty directories are persisted"
+                );
+                assert!(
+                    !destination.join("skip.txt").exists(),
+                    "filter exclusion reaches real storage"
+                );
+            }
+            assert!(
+                !data.join("timestamps").exists(),
+                "unsupported metadata fails before directory creation"
+            );
+            assert!(
+                !foreign.join("denied").exists(),
+                "copy cannot publish inside another extension's storage"
+            );
+            assert_eq!(
+                std::fs::read(root.join("source/nested/payload.bin")).expect("original source"),
+                bytes
+            );
+
+            #[cfg(unix)]
+            {
+                std::fs::create_dir_all(root.join("linked-source")).expect("linked source");
+                std::fs::write(root.join("linked-source/a-before-link"), b"must not be copied")
+                    .expect("earlier regular source");
+                std::os::unix::fs::symlink(
+                    "../source/nested/payload.bin",
+                    root.join("linked-source/z-link"),
+                )
+                .expect("native source symlink");
+                runtime
+                    .eval(
+                        r"
+globalThis.persistentLinkCopy = { done: false };
+(async () => {
+    const { cp } = await import('node:fs/promises');
+    let code;
+    try { await cp('linked-source', 'data/unsupported-link', { recursive: true }); }
+    catch (error) { code = error.code; }
+    globalThis.persistentLinkCopy = { done: true, code };
+})().catch(error => { globalThis.persistentLinkCopy.error = String(error); });
+",
+                    )
+                    .await
+                    .expect("exercise native symlink preflight");
+                drain_until_idle(&runtime, &clock).await;
+                let result = get_global_json(&runtime, "persistentLinkCopy").await;
+                assert_eq!(result["done"], json!(true), "{result}");
+                assert_eq!(result["code"], json!("ERR_PI_SHIM_UNSUPPORTED_OPERATION"));
+                assert!(
+                    !data.join("unsupported-link").exists(),
+                    "unsupported native link fails before earlier file copy"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn pijs_fs_copy_file_exclusive_preserves_persistent_host_data() {
+        futures::executor::block_on(async {
+            let workspace = tempfile::tempdir().expect("workspace");
+            let root = crate::extensions::safe_canonicalize(workspace.path());
+            let bytes = [0_u8, 255, 10, 128, 65];
+            std::fs::write(root.join("source.bin"), bytes).expect("write source");
+            for api in ["sync", "callback", "embedded", "module"] {
+                std::fs::write(root.join(format!("{api}-existing")), b"retained caller data")
+                    .expect("write existing destination");
+                std::fs::write(root.join(format!("{api}-overwrite")), b"replace this data")
+                    .expect("write overwrite destination");
+                if matches!(api, "embedded" | "module") {
+                    std::fs::write(root.join(format!("{api}-cp-overwrite")), b"replace this data")
+                        .expect("write cp destination");
+                }
+            }
+            let clock = Arc::new(DeterministicClock::new(0));
+            let config = PiJsRuntimeConfig {
+                cwd: root.display().to_string(),
+                ..PiJsRuntimeConfig::default()
+            };
+            let runtime = PiJsRuntime::with_clock_and_config_with_policy_for_extension(
+                Arc::clone(&clock),
+                config,
+                None,
+                "ext.copy-file".to_string(),
+            )
+            .await
+            .expect("create owner runtime");
+            runtime
+                .add_persistent_storage_root(root.clone(), "ext.copy-file")
+                .expect("grant persistent data directory");
+            runtime
+                .eval(
+                    r"
+globalThis.persistentCopy = { done: false };
+(async () => {
+    const fs = await import('node:fs');
+    const promised = await import('node:fs/promises');
+    const results = [], copies = [];
+    for (const api of ['sync', 'callback', 'embedded', 'module']) {
+        const copy = (destination, mode) => api === 'sync'
+            ? Promise.resolve().then(() => fs.copyFileSync('source.bin', destination, mode))
+            : api === 'callback' ? new Promise((resolve, reject) =>
+                fs.copyFile('source.bin', destination, mode, error => error ? reject(error) : resolve()))
+            : api === 'embedded' ? fs.promises.copyFile('source.bin', destination, mode)
+            : promised.copyFile('source.bin', destination, mode);
+        let refusalCode;
+        try { await copy(api + '-existing', fs.constants.COPYFILE_EXCL); }
+        catch (error) { refusalCode = error.code; }
+        const created = await copy(api + '-new', fs.constants.COPYFILE_EXCL);
+        const overwritten = await copy(api + '-overwrite');
+        results.push({ api, refusalCode, created: created === undefined, overwritten: overwritten === undefined });
+        if (api === 'embedded' || api === 'module') {
+            const cp = api === 'embedded' ? fs.promises.cp : promised.cp;
+            const skipped = await cp('source.bin', api + '-existing', { force: false });
+            let existingCode;
+            try { await cp('source.bin', api + '-existing', { force: false, errorOnExist: true }); }
+            catch (error) { existingCode = error.code; }
+            const created = await cp('source.bin', api + '-cp-new', { force: false });
+            const overwritten = await cp('source.bin', api + '-cp-overwrite');
+            copies.push({ api, existingCode, skipped: skipped === undefined,
+                created: created === undefined, overwritten: overwritten === undefined });
+        }
+    }
+    globalThis.persistentCopy = { done: true, results, copies };
+})().catch(error => { globalThis.persistentCopy.error = String(error); });
+",
+                )
+                .await
+                .expect("exercise persistent file copying");
+            drain_until_idle(&runtime, &clock).await;
+            let result = get_global_json(&runtime, "persistentCopy").await;
+            assert_eq!(result["done"], json!(true), "{result}");
+            for (index, api) in ["sync", "callback", "embedded", "module"]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(
+                    result["results"][index],
+                    json!({ "api": api, "refusalCode": "EEXIST", "created": true, "overwritten": true }),
+                    "{result}"
+                );
+                assert_eq!(
+                    std::fs::read(root.join(format!("{api}-existing"))).expect("read retained data"),
+                    b"retained caller data"
+                );
+                for suffix in ["new", "overwrite"] {
+                    assert_eq!(
+                        std::fs::read(root.join(format!("{api}-{suffix}"))).expect("read copied data"),
+                        bytes
+                    );
+                }
+            }
+            for (index, api) in ["embedded", "module"].into_iter().enumerate() {
+                assert_eq!(
+                    result["copies"][index],
+                    json!({ "api": api, "existingCode": "ERR_FS_CP_EEXIST", "skipped": true, "created": true, "overwritten": true }),
+                    "{result}"
+                );
+                for suffix in ["new", "overwrite"] {
+                    assert_eq!(
+                        std::fs::read(root.join(format!("{api}-cp-{suffix}")))
+                            .expect("read cp data"),
+                        bytes
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(root.join("source.bin")).expect("read original source"),
+                bytes
+            );
+        });
+    }
+
+    #[test]
     fn pijs_fs_path_bulk_writes_honor_open_flags() {
         futures::executor::block_on(async {
             let workspace = tempfile::tempdir().expect("workspace");
@@ -55734,6 +57588,337 @@ const defer = () => { let resolve, reject; const promise = new Promise((a,b) => 
                 "{result}",
             );
         });
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_end_false_preserves_node_writes_and_completion() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, Transform, promises } = await import('node:stream');
+const promised = await import('node:stream/promises');
+for (const [api, highWaterMark] of [['embedded', 64], ['module', 1]]) {
+    const writes = [], pending = [], errors = [];
+    let finals = 0, destroys = 0, flushes = 0, outcome = 'pending';
+    const destination = new Writable({ highWaterMark,
+        write(chunk, _encoding, callback) { writes.push(String(chunk)); pending.push(callback); },
+        final(callback) { finals++; callback(null); },
+        destroy(error, callback) { destroys++; callback(error); },
+    });
+    const onError = error => errors.push(error);
+    destination.on('error', onError);
+    const middle = new Transform({
+        transform(chunk, _encoding, callback) { callback(null, chunk); },
+        flush(callback) { flushes++; callback(null, 'flush'); },
+    });
+    const controller = new AbortController();
+    const source = Readable.from(['first', 'second']);
+    const work = api === 'embedded'
+        ? promises.pipeline(source, middle, destination, { end: false, signal: controller.signal })
+        : promised.pipeline([source, middle, destination], { end: false });
+    work.then(() => { outcome = 'success'; }, () => { outcome = 'failed'; });
+    await tick();
+    check(writes.join(',') === 'first' && pending.length === 1 && outcome === 'pending',
+        api + ' waits for the first actual destination write');
+    pending.shift()(null);
+    await tick();
+    check(writes.join(',') === 'first,second' && pending.length === 1 && outcome === 'pending',
+        api + ' acknowledges one write at a time');
+    pending.shift()(null);
+    await tick();
+    check(writes.join(',') === 'first,second,flush' && flushes === 1 && middle.writableFinished && middle.readableEnded,
+        api + ' ends and flushes intermediate transforms');
+    check(outcome === 'pending' && destination.writableNeedDrain === (highWaterMark === 1),
+        api + ' waits for the final callback even without backpressure');
+    pending.shift()(null);
+    check(await success(work, api + ' borrowed writer pipeline') === destination,
+        api + ' retains the existing destination return value');
+    check(!destination.writableEnded && !destination.destroyed && finals === 0 && destroys === 0,
+        api + ' success preserves the caller writable lifetime');
+    check(destination.listenerCount('drain') === 0 && destination.listenerCount('finish') === 0 &&
+        destination.listenerCount('close') === 0 && destination.listeners('error')[0] === onError &&
+        destination.listenerCount('error') === 1, api + ' success releases only pipeline observers');
+    const again = promised.pipeline(['repeat'], destination, { end: false });
+    await tick();
+    check(pending.length === 1 && writes.join(',') === 'first,second,flush,repeat',
+        api + ' permits a second pipeline into the same writer');
+    pending.shift()(null);
+    await success(again, 'reused borrowed writer');
+    check(!destination.writableEnded && !destination.destroyed && errors.length === 0,
+        api + ' reuse leaves the destination open and healthy');
+    controller.abort();
+    await tick();
+    check(!destination.destroyed, api + ' a retired pipeline signal cannot cancel the caller writer');
+    const finished = promises.finished(destination);
+    destination.end('manual');
+    await tick();
+    check(pending.length === 1 && finals === 0 && !destination.writableFinished,
+        api + ' only the caller can append a final chunk and end the writer');
+    pending.shift()(null);
+    await success(finished, 'caller-owned final completion');
+    check(destination.closed && finals === 1 && destroys === 1 && errors.length === 0,
+        api + ' the caller finalizes and releases its destination exactly once');
+}
+return checks;
+",
+            24,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_end_false_owns_node_failure_and_abort_cleanup() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, Writable, promises } = await import('node:stream');
+for (const mode of ['write', 'source-cleanup', 'abort', 'caller']) {
+    const reason = new Error(mode), secondary = new Error('secondary cleanup failure');
+    const controller = new AbortController();
+    let releaseWrite, releaseSource, releaseDestination, outcome, sourceDestroys = 0, destinationDestroys = 0;
+    const source = new Readable({
+        read() { this.push('payload'); this.push(null); },
+        destroy(_error, callback) { sourceDestroys++; releaseSource = callback; },
+    });
+    const destination = new Writable({
+        write(_chunk, _encoding, callback) { releaseWrite = callback; },
+        destroy(_error, callback) { destinationDestroys++; releaseDestination = callback; },
+    });
+    const onError = () => {};
+    source.on('error', onError);
+    destination.on('error', onError);
+    const work = promises.pipeline(source, destination, { end: false, signal: controller.signal })
+        .then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+    await tick(64);
+    check(typeof releaseWrite === 'function' && typeof releaseSource === 'function' && outcome === undefined,
+        mode + ' owns the final write and asynchronous source cleanup');
+    if (mode === 'write') releaseWrite(reason);
+    else if (mode === 'abort') controller.abort(reason);
+    else {
+        releaseWrite(null);
+        await tick();
+        if (mode === 'caller') destination.destroy(reason);
+    }
+    releaseSource(mode === 'source-cleanup' ? reason : null);
+    await tick(64);
+    check(outcome === undefined && destinationDestroys === 1 && typeof releaseDestination === 'function',
+        mode + ' cannot acknowledge failure before destination destruction settles');
+    releaseDestination(secondary);
+    await success(work, mode + ' cleanup settlement');
+    check(outcome?.ok === false && (mode === 'abort'
+        ? outcome.error.name === 'AbortError' && outcome.error.code === 'ABORT_ERR' && outcome.error.cause === reason
+        : outcome.error === reason), mode + ' preserves the first failure through secondary cleanup errors');
+    check(source.closed && destination.closed && sourceDestroys === 1 && destinationDestroys === 1,
+        mode + ' releases each admitted owner exactly once');
+    check(source.listenerCount('close') === 0 && destination.listenerCount('close') === 0 &&
+        destination.listenerCount('finish') === 0 && destination.listenerCount('drain') === 0 &&
+        source.listenerCount('error') === 1 && destination.listenerCount('error') === 1,
+        mode + ' retires pipeline observers after close');
+    const completed = outcome;
+    releaseWrite(null);
+    controller.abort(secondary);
+    await tick();
+    check(outcome === completed && sourceDestroys === 1 && destinationDestroys === 1,
+        mode + ' late callbacks and signals cannot resettle or destroy again');
+}
+for (const mode of ['destroy', 'throw']) {
+    const reason = new Error('unpipe ' + mode);
+    let releaseDestination, outcome, unpipes = 0;
+    const destination = new Writable({
+        write(_chunk, _encoding, callback) { callback(null); },
+        destroy(_error, callback) { releaseDestination = callback; },
+    });
+    destination.on('error', () => {});
+    const source = Readable.from(['payload'], { autoDestroy: false });
+    const unpipe = source.unpipe.bind(source);
+    source.unpipe = (...args) => {
+        const value = unpipe(...args);
+        unpipes++;
+        // This close reenters completion before the rest of the hook runs.
+        source.destroy();
+        if (mode === 'throw') throw reason;
+        destination.destroy(reason);
+        return value;
+    };
+    const work = promises.pipeline(source, destination, { end: false })
+        .then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+    await tick(64);
+    check(outcome === undefined && unpipes === 1 && typeof releaseDestination === 'function',
+        mode + ' a reentrant unpipe hook cannot publish premature success');
+    releaseDestination(reason);
+    await success(work, 'unpipe failure cleanup');
+    check(outcome?.ok === false && outcome.error === reason, mode + ' unpipe failure survives teardown');
+    check(source.closed && destination.closed, mode + ' unpipe failure releases source and destination');
+    check(destination.listenerCount('close') === 0 && destination.listenerCount('drain') === 0,
+        mode + ' unpipe failure retires its pipeline observers');
+}
+return checks;
+",
+            32,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_end_false_reuses_web_writer_after_source_cleanup() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, promises } = await import('node:stream');
+const promised = await import('node:stream/promises');
+const writes = [], pending = [];
+let releaseSource, closes = 0, aborts = 0, outcome;
+const destination = new WritableStream({
+    write(value) { writes.push(value); const held = defer(); pending.push(held); return held.promise; },
+    close() { closes++; },
+    abort() { aborts++; },
+});
+const object = { payload: 'first' };
+const source = new Readable({ objectMode: true,
+    read() { this.push(object); this.push(null); },
+    destroy(_error, callback) { releaseSource = callback; },
+});
+const work = promised.pipeline([source, destination], { end: false })
+    .then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+await tick(64);
+check(writes.length === 1 && writes[0] === object && destination.locked && outcome === undefined,
+    'a borrowed Web writer preserves values and waits for admitted writes');
+pending.shift().resolve();
+await tick(64);
+check(typeof releaseSource === 'function' && outcome === undefined && destination.locked && closes === 0 && aborts === 0,
+    'finished input retains the writer lock through source cleanup');
+releaseSource(null);
+await success(work, 'Web source cleanup');
+check(outcome?.ok === true && outcome.value === destination && !destination.locked && closes === 0 && aborts === 0,
+    'successful cleanup releases the caller writer without closing or aborting it');
+const control = new AbortController();
+const again = promises.pipeline(['second'], destination, { end: false, signal: control.signal });
+await tick(64);
+check(destination.locked && writes.length === 2 && writes[1] === 'second' && pending.length === 1,
+    'a second pipeline can acquire and write the same Web destination');
+pending.shift().resolve();
+check(await success(again, 'second Web pipeline') === destination && !destination.locked && closes === 0 && aborts === 0,
+    'sequential Web pipelines preserve caller ownership');
+control.abort();
+await tick();
+check(!destination.locked && aborts === 0, 'a retired pipeline signal cannot abort the caller Web writer');
+const writer = destination.getWriter();
+const manual = writer.write('manual');
+await tick();
+check(writes.join(',') === '[object Object],second,manual' && pending.length === 1,
+    'the caller can append data after both pipelines complete');
+pending.shift().resolve();
+await success(manual, 'caller Web write');
+await success(writer.close(), 'caller Web close');
+writer.releaseLock();
+check(closes === 1 && aborts === 0 && !destination.locked, 'only the caller closes its shared Web destination');
+return checks;
+",
+            8,
+        );
+    }
+
+    #[test]
+    fn pijs_stream_pipeline_end_false_awaits_web_abort_and_late_failure() {
+        assert_web_stream_fixture(
+            r"
+const { Readable, promises } = await import('node:stream');
+for (const mode of ['source-cleanup', 'abort']) {
+    const reason = new Error(mode), write = defer(), aborted = defer();
+    const controller = new AbortController();
+    let releaseSource, outcome, abortReason, writes = 0, aborts = 0, closes = 0;
+    const source = new Readable({
+        read() { this.push('payload'); this.push(null); },
+        destroy(_error, callback) { releaseSource = callback; },
+    });
+    const destination = new WritableStream({
+        write() { writes++; return write.promise; },
+        abort(error) { aborts++; abortReason = error; return aborted.promise; },
+        close() { closes++; },
+    });
+    const work = promises.pipeline(source, destination, { end: false, signal: controller.signal })
+        .then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+    await tick(64);
+    check(writes === 1 && typeof releaseSource === 'function' && destination.locked && outcome === undefined,
+        mode + ' owns the actual Web write and source cleanup');
+    if (mode === 'abort') {
+        controller.abort(reason);
+        releaseSource(null);
+        await tick(64);
+        check(destination.locked && outcome === undefined && aborts === 0,
+            'abort retains ownership while the Web stream finishes its in-flight write');
+    } else {
+        write.resolve();
+        await tick(64);
+        check(destination.locked && outcome === undefined && aborts === 0,
+            'a finished adapter retains ownership for a late source cleanup failure');
+        releaseSource(reason);
+    }
+    write.resolve();
+    await tick(64);
+    check(destination.locked && outcome === undefined && aborts === 1 && closes === 0,
+        mode + ' does not release the writer or acknowledge failure while abort is pending');
+    aborted.resolve();
+    await success(work, mode + ' Web abort cleanup');
+    check(outcome?.ok === false && (mode === 'abort'
+        ? outcome.error.name === 'AbortError' && outcome.error.cause === reason && abortReason === outcome.error
+        : outcome.error === reason && abortReason === reason), mode + ' preserves the originating failure');
+    check(!destination.locked && source.closed && aborts === 1 && closes === 0,
+        mode + ' releases the reader and writer only after abort settles');
+}
+
+// A controlled writer exposes a closed rejection independently of abort so
+// the finished-adapter race does not depend on a host Web Streams scheduler.
+const closed = defer(), aborted = defer(), reason = new Error('late writer failure');
+let releaseSource, outcome, aborts = 0, releases = 0;
+const destination = {
+    locked: false,
+    getWriter() {
+        this.locked = true;
+        return {
+            closed: closed.promise,
+            write() { return Promise.resolve(); },
+            abort(error) { check(error === reason, 'writer rejection initiates abort with its original error'); aborts++; return aborted.promise; },
+            releaseLock() { releases++; destination.locked = false; },
+        };
+    },
+};
+const source = new Readable({
+    read() { this.push('payload'); this.push(null); },
+    destroy(_error, callback) { releaseSource = callback; },
+});
+const work = promises.pipeline(source, destination, { end: false })
+    .then(value => { outcome = { ok: true, value }; }, error => { outcome = { ok: false, error }; });
+await tick(64);
+closed.reject(reason);
+await tick(64);
+releaseSource(null);
+await tick(64);
+check(outcome === undefined && destination.locked && aborts === 1 && releases === 0,
+    'writer.closed failure is latched before the last source cleanup can publish success');
+aborted.resolve();
+await success(work, 'late writer abort cleanup');
+check(outcome?.ok === false && outcome.error === reason && !destination.locked && releases === 1,
+    'late writer failure rejects once after its abort releases the lock');
+
+const unpipeReason = new Error('Web destination failed during unpipe');
+let webController, unpipes = 0;
+const webDestination = new WritableStream({
+    start(controller) { webController = controller; },
+    write() {},
+});
+const input = Readable.from(['payload'], { autoDestroy: false });
+const unpipe = input.unpipe.bind(input);
+input.unpipe = (...args) => {
+    const value = unpipe(...args);
+    unpipes++;
+    input.destroy();
+    webController.error(unpipeReason);
+    return value;
+};
+await rejectsWith(promises.pipeline(input, webDestination, { end: false }), unpipeReason,
+    'a Web error from unpipe wins before the queued writer.closed observer releases ownership');
+check(unpipes === 1 && input.closed && !webDestination.locked,
+    'a Web unpipe failure cleans up once and releases its writer after rejection');
+return checks;
+",
+            15,
+        );
     }
 
     #[test]
