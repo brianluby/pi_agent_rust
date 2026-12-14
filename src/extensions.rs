@@ -1038,16 +1038,17 @@ pub struct SessionActionOrigin {
     generation: u64,
 }
 
-/// Usage of the active request's model context before extension transforms.
+/// A fresh context-usage snapshot for one extension dispatch.
 ///
-/// Supplied by the agent for one dispatch, never retained in the session-context
-/// cache. Tokens are a model-aware estimate, not cumulative billing usage.
+/// Session-backed measurements retain the latest successful provider usage and
+/// estimate its persistent tail. Unknown tokens preserve the reader's window
+/// without mislabeling a different whole-history estimate as measured usage.
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExtensionContextUsage {
-    tokens: u64,
+    tokens: Option<u64>,
     context_window: u32,
-    percent: f64,
+    percent: Option<f64>,
 }
 
 impl ExtensionContextUsage {
@@ -1061,16 +1062,33 @@ impl ExtensionContextUsage {
         #[allow(clippy::cast_precision_loss)]
         let percent = tokens as f64 / f64::from(context_window) * 100.0;
         Some(Self {
-            tokens,
+            tokens: Some(tokens),
             context_window,
-            percent,
+            percent: Some(percent),
         })
+    }
+
+    fn with_tokens(mut self, tokens: Option<u64>) -> Self {
+        self.tokens = tokens;
+        #[allow(clippy::cast_precision_loss)] // A display percentage, not a billing quantity.
+        {
+            self.percent =
+                tokens.map(|tokens| tokens as f64 / f64::from(self.context_window) * 100.0);
+        }
+        self
     }
 }
 
 /// Minimal session access for extensions (hostcalls).
 #[async_trait]
 pub trait ExtensionSession: Send + Sync {
+    /// Make lazy session history available before extension reads. Implementors
+    /// that already retain complete history need no preparation. Failures must
+    /// propagate to the caller instead of masquerading as an empty transcript.
+    async fn prepare_history(&self) -> Result<()> {
+        Ok(())
+    }
+
     async fn get_state(&self) -> Value;
     async fn get_messages(&self) -> Vec<SessionMessage>;
     async fn get_entries(&self) -> Vec<Value>;
@@ -15932,6 +15950,14 @@ async fn build_js_runtime_shards(
             .iter()
             .find(|(owner, _)| owner == &extension_id)
         {
+            // Only the admitted, unambiguous installed package may consume
+            // this settings section. Never grant access to the agent directory.
+            if namespaces
+                .iter()
+                .any(|ns| ns == Path::new("@rochecompaan/pi-context-paging"))
+            {
+                runtime.allow_agent_settings_section(&extension_id, "contextPaging");
+            }
             roots.extend(
                 namespaces
                     .iter()
@@ -17301,6 +17327,9 @@ async fn dispatch_extension_event_across_shards_until(
                 else {
                     continue;
                 };
+                if value.get("__pi_context_aborted") == Some(&Value::Bool(true)) {
+                    return Ok(value);
+                }
                 let next = if value.is_array() {
                     Some(value)
                 } else {
@@ -21785,6 +21814,20 @@ async fn dispatch_hostcall_session_fast_ref(
     };
 
     let opcode = parse_session_opcode_atom(op);
+    if matches!(
+        opcode,
+        Some(
+            CommonHostcallOpcode::SessionGetMessages
+                | CommonHostcallOpcode::SessionGetEntries
+                | CommonHostcallOpcode::SessionGetBranch
+        )
+    ) && let Err(err) = session.prepare_history().await
+    {
+        return HostcallOutcome::Error {
+            code: err.hostcall_error_code().to_string(),
+            message: err.to_string(),
+        };
+    }
     let invalidate_ctx_cache = matches!(
         opcode,
         Some(
@@ -24159,6 +24202,16 @@ async fn dispatch_hostcall_session_ref(
         };
     };
 
+    if matches!(
+        op_kind,
+        SessionHostcallOp::GetMessages | SessionHostcallOp::GetEntries | SessionHostcallOp::GetBranch
+    ) && let Err(err) = session.prepare_history().await
+    {
+        return HostcallOutcome::Error {
+            code: err.hostcall_error_code().to_string(),
+            message: err.to_string(),
+        };
+    }
     let invalidate_ctx_cache = matches!(
         op_kind,
         SessionHostcallOp::AppendMessage
@@ -25527,6 +25580,7 @@ pub(crate) struct RegistrySnapshot {
     pub flags: Vec<Value>,
     /// Current working directory.
     pub cwd: Option<String>,
+    pub project_trusted: bool,
     /// Model registry key-value pairs.
     pub model_registry_values: HashMap<String, String>,
     /// Current provider identifier.
@@ -25666,6 +25720,7 @@ struct ExtensionManagerInner {
     mcp_servers: Vec<Value>,
     flags: Vec<Value>,
     cwd: Option<String>,
+    project_trusted: bool,
     model_registry_values: HashMap<String, String>,
     current_provider: Option<String>,
     current_model_id: Option<String>,

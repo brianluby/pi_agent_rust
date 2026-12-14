@@ -9874,7 +9874,9 @@ export default { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, Te
 
     modules.insert(
         "@mariozechner/pi-coding-agent".to_string(),
-        compressed_js_literal!(r#"
+        compressed_js_literal!(concat!(
+            include_str!("extensions_js/session_projection.js"),
+            r#"
 export const VERSION = "0.0.0";
 
 export const DEFAULT_MAX_LINES = 2000;
@@ -10032,34 +10034,10 @@ export function bashExecutionToText(msg) {
   return text;
 }
 
-export function createCustomMessage(customType, content, display, details, timestamp) {
-  return {
-    role: "custom",
-    customType,
-    content,
-    display,
-    details,
-    timestamp: new Date(timestamp).getTime(),
-  };
-}
-
-export function createBranchSummaryMessage(summary, fromId, timestamp) {
-  return {
-    role: "branchSummary",
-    summary,
-    fromId,
-    timestamp: new Date(timestamp).getTime(),
-  };
-}
-
-export function createCompactionSummaryMessage(summary, tokensBefore, timestamp) {
-  return {
-    role: "compactionSummary",
-    summary,
-    tokensBefore,
-    timestamp: new Date(timestamp).getTime(),
-  };
-}
+export {
+  createCustomMessage, createBranchSummaryMessage, createCompactionSummaryMessage,
+  sessionEntryToContextMessages, buildSessionProjection, buildSessionContext,
+};
 
 // Port of upstream messages.ts convertToLlm (gh #167 / bd-9wkml): transform
 // AgentMessages (including custom roles) into LLM-compatible messages.
@@ -10122,115 +10100,6 @@ export function serializeConversation(entries) {
   } catch {
     return String(entries ?? "");
   }
-}
-
-// Port of upstream session-manager.ts buildSessionContext (gh #167 /
-// bd-9wkml): resolve the leaf->root branch, track thinkingLevel/model along
-// the path, and apply compaction kept-entry semantics. Port-side hardening
-// beyond upstream: a corrupted parentId chain (cycle/duplicate ids) must
-// terminate instead of hanging the extension runtime.
-export function buildSessionContext(entries = [], leafId = undefined, byId = undefined) {
-  const list = Array.isArray(entries) ? entries : [];
-  let index = byId && typeof byId.get === "function" ? byId : null;
-  if (!index) {
-    index = new Map();
-    for (const entry of list) {
-      if (entry && typeof entry === "object" && typeof entry.id === "string") {
-        index.set(entry.id, entry);
-      }
-    }
-  }
-
-  // Explicit null leaf: navigated to before the first entry.
-  if (leafId === null) {
-    return { messages: [], thinkingLevel: "off", model: null };
-  }
-
-  let leaf;
-  if (leafId) leaf = index.get(leafId);
-  if (!leaf) leaf = list[list.length - 1];
-  if (!leaf) {
-    return { messages: [], thinkingLevel: "off", model: null };
-  }
-
-  // Walk from leaf to root, collecting the path (cycle-guarded).
-  const path = [];
-  const visited = new Set();
-  let current = leaf;
-  while (current) {
-    const id = typeof current.id === "string" ? current.id : null;
-    if (id !== null) {
-      if (visited.has(id)) break;
-      visited.add(id);
-    }
-    path.unshift(current);
-    current = current.parentId ? index.get(current.parentId) : undefined;
-  }
-
-  // Extract settings and find the last compaction along the path.
-  let thinkingLevel = "off";
-  let model = null;
-  let compaction = null;
-  for (const entry of path) {
-    if (!entry || typeof entry !== "object") continue;
-    if (entry.type === "thinking_level_change") {
-      thinkingLevel = entry.thinkingLevel;
-    } else if (entry.type === "model_change") {
-      model = { provider: entry.provider, modelId: entry.modelId };
-    } else if (entry.type === "message" && entry.message && entry.message.role === "assistant") {
-      model = { provider: entry.message.provider, modelId: entry.message.model };
-    } else if (entry.type === "compaction") {
-      compaction = entry;
-    }
-  }
-
-  const messages = [];
-  const appendMessage = (entry) => {
-    if (!entry || typeof entry !== "object") return;
-    if (entry.type === "message") {
-      messages.push(entry.message);
-    } else if (entry.type === "custom_message") {
-      messages.push(
-        createCustomMessage(entry.customType, entry.content, entry.display, entry.details, entry.timestamp),
-      );
-    } else if (entry.type === "branch_summary" && entry.summary) {
-      messages.push(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
-    }
-  };
-
-  if (compaction) {
-    // Summary first, then kept pre-compaction entries (from firstKeptEntryId
-    // up to the compaction), then everything after the compaction. When
-    // firstKeptEntryId is missing from the pre-compaction path (degenerate
-    // corrupted session), no pre-compaction entry is kept -- matching both
-    // upstream and the Rust builder's effective output.
-    messages.push(
-      createCompactionSummaryMessage(compaction.summary, compaction.tokensBefore, compaction.timestamp),
-    );
-
-    const compactionIdx = path.findIndex((e) => e && e.type === "compaction" && e.id === compaction.id);
-
-    let foundFirstKept = false;
-    for (let i = 0; i < compactionIdx; i++) {
-      const entry = path[i];
-      if (entry && entry.id === compaction.firstKeptEntryId) {
-        foundFirstKept = true;
-      }
-      if (foundFirstKept) {
-        appendMessage(entry);
-      }
-    }
-
-    for (let i = compactionIdx + 1; i < path.length; i++) {
-      appendMessage(path[i]);
-    }
-  } else {
-    for (const entry of path) {
-      appendMessage(entry);
-    }
-  }
-
-  return { messages, thinkingLevel, model };
 }
 
 export function parseFrontmatter(text) {
@@ -10546,6 +10415,13 @@ export function copyToClipboard(_text) {
 }
 
 export function getAgentDir() {
+  // The host assigns <agentDir>/extension-data/<id> even if env is denied.
+  // Respect its configured directory without exposing environment variables.
+  const dataDir = globalThis.pi?.dataDir;
+  if (typeof dataDir === "string") {
+    const match = /^(.*)[\\/]extension-data[\\/][^\\/]+$/.exec(dataDir);
+    if (match) return match[1];
+  }
   const home =
     globalThis.pi && globalThis.pi.env && typeof globalThis.pi.env.get === "function"
       ? globalThis.pi.env.get("HOME") || globalThis.pi.env.get("USERPROFILE")
@@ -10728,6 +10604,7 @@ export class SessionManager {
     const identity = this._identity();
     return identity && typeof identity.id === "string" && identity.id ? identity.id : null;
   }
+  buildSessionProjection() { return buildSessionProjection([]); }
   buildSessionContext() { return buildSessionContext([]); }
 }
 
@@ -10813,10 +10690,59 @@ export function truncateToVisualLines(text, maxLines = DEFAULT_MAX_LINES) {
   return lines.slice(0, Math.floor(maxLines)).join("\n");
 }
 
-export function estimateTokens(input) {
-  const raw = typeof input === "string" ? input : JSON.stringify(input ?? "");
-  // Deterministic rough heuristic (chars / 4).
-  return Math.max(1, Math.ceil(String(raw).length / 4));
+const ESTIMATED_IMAGE_CHARS = 4800;
+
+function estimateTextAndImageContentChars(content) {
+  if (typeof content === "string") return content.length;
+  let chars = 0;
+  for (const block of content) {
+    if (block.type === "text" && block.text) {
+      chars += block.text.length;
+    } else if (block.type === "image") {
+      chars += ESTIMATED_IMAGE_CHARS;
+    }
+  }
+  return chars;
+}
+
+export function estimateTokens(message) {
+  // Count model-visible content. Serializing the whole message incorrectly
+  // charges image encodings, reasoning signatures and tool-result details to
+  // the context budget, which can evict history or abort a paging request.
+  let chars = 0;
+  switch (message.role) {
+    case "system":
+      chars = estimateTextAndImageContentChars(message.content);
+      if (message.sections) {
+        for (const section of Object.values(message.sections)) {
+          if (section) chars += section.length;
+        }
+      }
+      if (message.toolsAdded) chars += JSON.stringify(message.toolsAdded).length;
+      return Math.ceil(chars / 4);
+    case "user":
+    case "custom":
+    case "toolResult":
+      return Math.ceil(estimateTextAndImageContentChars(message.content) / 4);
+    case "assistant":
+      for (const block of message.content) {
+        if (block.type === "text") {
+          chars += block.text.length;
+        } else if (block.type === "thinking") {
+          chars += block.thinking.length;
+        } else if (block.type === "toolCall") {
+          chars += block.name.length + JSON.stringify(block.arguments).length;
+        }
+      }
+      return Math.ceil(chars / 4);
+    case "bashExecution":
+      return Math.ceil((message.command.length + message.output.length) / 4);
+    case "branchSummary":
+    case "compactionSummary":
+      return Math.ceil(message.summary.length / 4);
+    default:
+      return 0;
+  }
 }
 
 export function isToolCallEventType(value) {
@@ -10863,6 +10789,8 @@ export default {
   createCompactionSummaryMessage,
   convertToLlm,
   serializeConversation,
+  sessionEntryToContextMessages,
+  buildSessionProjection,
   buildSessionContext,
   parseFrontmatter,
   getMarkdownTheme,
@@ -10903,7 +10831,8 @@ export default {
   AuthStorage,
   createAgentSession,
 };
-"#)
+"#
+        ))
         .trim()
         .to_string(),
     );
@@ -14758,6 +14687,13 @@ export function readFileSync(path, encoding) {
     }
     const bytes = Buffer.from(copy.buffer);
     return selected === undefined ? bytes : bytes.toString(selected);
+  }
+  // Read an explicitly granted settings section as JSON. Native code
+  // matches both the current owner and the exact host-selected path.
+  if (typeof path === "string" && path.endsWith("settings.json") &&
+      typeof globalThis.__pi_host_settings_section === "function") {
+    const section = globalThis.__pi_host_settings_section(path);
+    if (typeof section === "string") return __pi_vfs.decodeBytes(Buffer.from(section), encoding);
   }
   const resolved = __pi_vfs.resolvePathForRead(path, true);
   let bytes = __pi_vfs.isPersistentPath(resolved) ? undefined : __pi_vfs.files.get(resolved)?.bytes;
@@ -23497,6 +23433,7 @@ pub struct PiJsRuntime<C: SchedulerClock = WallClock> {
     owner_extension_id: Option<Arc<str>>,
     sqlite_state: Rc<RefCell<sqlite::SqliteRuntime>>,
     compression_state: Rc<RefCell<compression::CompressionRuntime>>,
+    crypto_state: Rc<RefCell<crate::crypto_shim::AsyncCryptoRuntime>>,
     process_sessions: process_session::ProcessSessions,
 }
 
@@ -23849,6 +23786,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
             owner_extension_id,
             sqlite_state: Rc::new(RefCell::new(sqlite::SqliteRuntime::default())),
             compression_state: Rc::new(RefCell::new(compression::CompressionRuntime::default())),
+            crypto_state: Rc::new(RefCell::new(crate::crypto_shim::AsyncCryptoRuntime::default())),
             process_sessions,
         };
 
@@ -23924,6 +23862,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
     pub(crate) fn cancel_native_resources_for_quarantine(&self) {
         self.process_sessions.close_all();
         self.compression_state.borrow_mut().retire();
+        self.crypto_state.borrow_mut().retire();
         self.sqlite_state.borrow_mut().retire();
         let streams = std::mem::take(&mut *self.deferred_hostcalls.borrow_mut());
         drop(streams);
@@ -23940,6 +23879,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
     pub async fn scrub_for_cold_drop(&self) -> Result<PiJsRealmScrubReport> {
         self.process_sessions.close_all();
         self.compression_state.borrow_mut().retire();
+        self.crypto_state.borrow_mut().retire();
         self.sqlite_state
             .borrow_mut()
             .reset()
@@ -24182,6 +24122,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
     fn reset_host_bookkeeping_before_drop(&self) {
         self.process_sessions.close_all();
         self.compression_state.borrow_mut().retire();
+        self.crypto_state.borrow_mut().retire();
         self.sqlite_state
             .borrow_mut()
             .reset()
@@ -25067,6 +25008,17 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
             .map_err(|error| Error::extension(format!("Invalid persistent storage grant: {error}")))
     }
 
+    /// Expose only the approved top-level setting to this runtime's owner.
+    pub(crate) fn allow_agent_settings_section(&self, owner: &str, key: &'static str) {
+        if self.owner_extension_id.as_deref() == Some(owner)
+            && let Some(dir) = self.agent_directory()
+        {
+            let mut state = self.module_state.borrow_mut();
+            state.persistent_storage.settings_section =
+                Some((owner.to_owned(), dir.join("settings.json"), key));
+        }
+    }
+
     /// Grant read-only access to one host configuration file. Its parent is a
     /// protected namespace, not a directory read grant or a module search root.
     /// Missing files remain missing; registration never creates host paths.
@@ -25150,6 +25102,14 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
         if sanitized_id.is_empty() {
             return None;
         }
+        Some(
+            self.agent_directory()?
+                .join("extension-data")
+                .join(sanitized_id),
+        )
+    }
+
+    fn agent_directory(&self) -> Option<PathBuf> {
         let is_win_env = uses_windows_environment(&self.config.env);
         let configured_agent_dir =
             configured_environment_value(&self.config.env, "PI_CODING_AGENT_DIR", is_win_env)
@@ -25164,7 +25124,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
                     .join(".pi")
                     .join("agent")
             });
-        let agent_dir = configured_agent_dir
+        configured_agent_dir
             .map(|dir| crate::extensions::safe_canonicalize(&dir))
             .or(configured_home_agent_dir)
             .or_else(|| {
@@ -25173,8 +25133,7 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
                     .filter(|value| !value.trim().is_empty())
                     .map(|dir| crate::extensions::safe_canonicalize(Path::new(&dir)))
             })
-            .or_else(|| self.application_storage_root(Path::new("agent")))?;
-        Some(agent_dir.join("extension-data").join(sanitized_id))
+            .or_else(|| self.application_storage_root(Path::new("agent")))
     }
 
     /// Register a peer extension root as an ownership boundary without
@@ -27220,6 +27179,13 @@ impl<C: SchedulerClock + 'static> PiJsRuntime<C> {
 
                 // Register crypto hostcalls for node:crypto module
                 crate::crypto_shim::register_crypto_hostcalls(&global)?;
+                // Callback work belongs to this realm, like owned timers.
+                // An invocation fence also closes on successful hook return,
+                // so capturing it would cancel valid background callbacks.
+                crate::crypto_shim::register_async_crypto_hostcalls(
+                    &global,
+                    Rc::clone(&self.crypto_state),
+                )?;
 
                 // Inject WebAssembly polyfill (wasmtime-backed) when wasm-host feature is enabled
                 #[cfg(feature = "wasm-host")]
@@ -27689,6 +27655,7 @@ Object.defineProperty(globalThis, '__pi_session_identity', {
     enumerable: false,
 });
 let __pi_current_system_prompt = null;
+let __pi_host_tool_catalog = null;
 
 // Async task tracking for Rust-driven calls (tool exec, command exec, event dispatch).
 // task_id -> { status: 'pending'|'resolved'|'rejected', value?, error? }
@@ -27867,6 +27834,7 @@ function __pi_reset_extension_runtime_state(bridge_secret) {
     __pi_map_clear_primordial(__pi_tasks);
     __pi_map_clear_primordial(__pi_pending_hostcalls);
     __pi_map_clear_primordial(__pi_timer_callbacks);
+    globalThis.__pi_crypto_async_runtime.resetCallbacks(bridge_secret);
     __pi_timer_runtime.reset(bridge_secret);
     __pi_map_clear_primordial(__pi_event_listeners);
     __pi_map_clear_primordial(__pi_event_batch_contexts);
@@ -27874,6 +27842,7 @@ function __pi_reset_extension_runtime_state(bridge_secret) {
     __pi_session_identity.file = null;
     __pi_session_identity.dir = null;
     __pi_current_system_prompt = null;
+    __pi_host_tool_catalog = null;
 
     const after = __pi_runtime_registry_snapshot();
     const clean =
@@ -28891,10 +28860,31 @@ function __pi_set_active_tools(tools) {
     } catch (_) {}
 }
 
+// Only expose public schemas. A guest editing its returned parameters must
+// not change input validation, another handler's view, or the next request.
+function __pi_get_all_tools() {
+    const tools = new Map();
+    const add = (tool) => {
+        if (!tool || typeof tool.name !== 'string') return;
+        tools.set(tool.name, {
+            name: tool.name,
+            description: typeof tool.description === 'string' ? tool.description : '',
+            parameters: tool.parameters || { type: 'object', properties: {} },
+        });
+    };
+    for (const tool of __pi_host_tool_catalog?.extensions || []) add(tool);
+    for (const tool of __pi_get_registered_tools()) add(tool);
+    for (const tool of __pi_host_tool_catalog?.request || []) add(tool);
+    return JSON.parse(JSON.stringify(Array.from(tools.values())));
+}
+
 function __pi_get_active_tools() {
     const ext = __pi_current_extension_or_throw();
-    if (!Array.isArray(ext.activeTools)) return undefined;
-    return ext.activeTools.slice();
+    const catalog = __pi_host_tool_catalog;
+    if (catalog?.request) return catalog.request.map((tool) => tool.name);
+    if (Array.isArray(ext.activeTools)) return ext.activeTools.slice();
+    if (catalog?.active) return catalog.active.slice();
+    return __pi_get_all_tools().map((tool) => tool.name);
 }
 
 function __pi_get_model() {
@@ -29524,9 +29514,26 @@ function __pi_make_extension_ctx(ctx_payload) {
         }
     }
 
+    // Session headers may only provide the model ID and provider. Use this
+    // request's window when available, without altering the persisted model.
+    if (contextUsage && model && typeof model === 'object' && model.contextWindow == null) {
+        model = { ...model, contextWindow: contextUsage.contextWindow };
+    }
+    const requestPrompt = typeof ctx_payload?.requestSystemPrompt === 'string'
+        ? ctx_payload.requestSystemPrompt : undefined;
+    __pi_host_tool_catalog = {
+        extensions: Array.isArray(ctx_payload?.extensionTools) ? ctx_payload.extensionTools : [],
+        request: Array.isArray(ctx_payload?.requestTools) ? ctx_payload.requestTools : null,
+        active: Array.isArray(ctx_payload?.activeTools) ? ctx_payload.activeTools : null,
+    };
+    const projectTrusted = ctx_payload?.projectTrusted === true;
     const sessionManager = {
         getEntries: () => entries,
         getBranch: () => branch,
+        // The host has already selected the active path. Re-walking parent
+        // links would lose legacy entries without IDs or choose a sibling.
+        buildSessionProjection: () => projectSessionBranch(branch),
+        buildSessionContext: () => sessionContextFromProjection(projectSessionBranch(branch)),
         getLeafEntry: () => leafEntry,
         getSessionId: () => sessionId,
         getSessionFile: () => sessionFile,
@@ -29541,8 +29548,9 @@ function __pi_make_extension_ctx(ctx_payload) {
         },
         ui: __pi_make_extension_ui(hasUI),
         sessionManager: sessionManager,
+        isProjectTrusted: () => projectTrusted,
         model: model,
-        getSystemPrompt: () => __pi_current_system_prompt,
+        getSystemPrompt: () => requestPrompt ?? __pi_current_system_prompt,
         getContextUsage: () => contextUsage === undefined ? undefined : { ...contextUsage },
         modelRegistry: {
             // Synchronous catalog lookup (upstream ModelRegistry.find parity,
@@ -29730,17 +29738,21 @@ const __pi_tool_result_json = globalThis.__pi_tool_result_json_native;
 	    if (eventName === 'context') {
 	        const base = event_payload && typeof event_payload === 'object' ? event_payload : {};
 	        let currentMessages = Array.isArray(base.messages) ? base.messages : [];
+	        let aborted = false;
+	        const abort = () => { aborted = true; };
 	        for (const entry of handlers) {
 	            const handler = entry && entry.handler;
 	            if (typeof handler !== 'function') continue;
 	            const event = Object.assign({ type: 'context' }, base, { messages: currentMessages });
 	            let result = undefined;
 	            try {
-	                result = await __pi_with_extension_async(entry.extensionId, () => handler(event, ctx));
+	                result = await __pi_with_extension_async(entry.extensionId, () => handler(event, { ...ctx, abort }));
 	            } catch (e) {
 	                try { globalThis.console && globalThis.console.error && globalThis.console.error('Event handler error:', eventName, entry.extensionId, e); } catch (_e) {}
+	                if (aborted) return { __pi_context_aborted: true };
 	                continue;
 	            }
+	            if (aborted) return { __pi_context_aborted: true };
 	            // A void handler keeps prior rewrites, including in-place array
 	            // changes. Each subsequent handler sees the current messages.
 	            if (Array.isArray(event.messages)) currentMessages = event.messages;
@@ -30785,6 +30797,7 @@ const __pi_events_hostcall = __pi_make_hostcall(__pi_events_native);
     getFlag: __pi_get_flag,
     setActiveTools: __pi_set_active_tools,
     getActiveTools: __pi_get_active_tools,
+    getAllTools: __pi_get_all_tools,
     getModel: __pi_get_model,
     setModel: __pi_set_model,
     getThinkingLevel: __pi_get_thinking_level,
@@ -30830,6 +30843,7 @@ if (__pi_det_cwd) {
 }
 
 "),
+            compressed_js_literal!(include_str!("extensions_js/session_projection.js")),
             compressed_js_literal!(r"try { Object.freeze(pi.process.args); } catch (_) {}
 try { Object.freeze(pi.process); } catch (_) {}
 
@@ -32878,6 +32892,117 @@ const __pi_timer_runtime = (() => {
         },
     });
 })();
+
+// Crypto completions use the actor's owned timers and captured host logger.
+// User callbacks run only after a terminal result has been consumed, outside
+// computation/decoding error handling, so throwing can never invoke them twice.
+Object.defineProperty(globalThis, '__pi_crypto_async_runtime', {
+    value: (() => {
+        let callbackEpoch = 0;
+        const pbkdf2 = globalThis.__pi_crypto_pbkdf2_async_native;
+        const scrypt = globalThis.__pi_crypto_scrypt_async_native;
+        const poll = globalThis.__pi_crypto_kdf_poll_native;
+        const cancel = globalThis.__pi_crypto_kdf_cancel_native;
+        const schedule = __pi_timer_runtime.setTimeout;
+        const clear = __pi_timer_runtime.clear;
+        const report = globalThis.__pi_console_output_native;
+        const parse = JSON.parse;
+        const stringify = String;
+        const ErrorType = Error;
+        const TypeErrorType = TypeError;
+        return Object.freeze({
+            submit(kind, args, callback, decodeHex) {
+                const native = kind === 'pbkdf2' ? pbkdf2 : kind === 'scrypt' ? scrypt : null;
+                if (typeof native !== 'function' || typeof poll !== 'function' ||
+                    typeof cancel !== 'function') {
+                    throw new ErrorType('Asynchronous crypto host support is unavailable');
+                }
+                if (typeof callback !== 'function' || typeof decodeHex !== 'function') {
+                    throw new TypeErrorType('Crypto callback and decoder must be functions');
+                }
+                const owner = __pi_get_current_extension_id();
+                const scheduledEpoch = callbackEpoch;
+                let settled = false;
+                let jobId;
+
+                const deliver = (args) => {
+                    const invoke = () => {
+                        try { __pi_reflect_apply_primordial(callback, undefined, args); }
+                        catch (error) {
+                            // Coercion may run guest code, so retain the owner
+                            // while reporting through the immutable host path.
+                            let message;
+                            try { message = stringify(error); }
+                            catch (_) { message = '<unprintable callback error>'; }
+                            report('error', 'Crypto callback error: ' + message);
+                        }
+                    };
+                    try {
+                        if (owner) __pi_with_extension_sync(owner, invoke);
+                        else {
+                            if (__pi_get_current_extension_id()) {
+                                report('error', 'Unowned crypto callback cannot borrow extension authority');
+                                return;
+                            }
+                            invoke();
+                        }
+                    } catch (_) {
+                        report('error', 'Crypto callback dispatch failed: extension scope unavailable');
+                    }
+                };
+                const check = () => {
+                    if (settled) return;
+                    if (scheduledEpoch !== callbackEpoch) {
+                        settled = true;
+                        cancel(jobId);
+                        return;
+                    }
+                    let args;
+                    try {
+                        const terminal = poll(jobId);
+                        if (terminal === null || terminal === undefined) {
+                            schedule(check, 1);
+                            return;
+                        }
+                        // Settle before decoder or callback code can re-enter.
+                        settled = true;
+                        const result = parse(terminal);
+                        // Provider cleanup may briefly pump a quarantined
+                        // realm. Retirement is silent even in that cleanup.
+                        if (result && result.retired === true) return;
+                        if (result && typeof result.error === 'string') {
+                            args = [new ErrorType(result.error)];
+                        } else if (result && typeof result.value === 'string') {
+                            args = [null, decodeHex(result.value)];
+                        } else {
+                            args = [new ErrorType('Invalid asynchronous crypto result')];
+                        }
+                    } catch (error) {
+                        settled = true;
+                        cancel(jobId);
+                        args = [error];
+                    }
+                    // A decoder can run guest code and initiate teardown.
+                    if (scheduledEpoch === callbackEpoch) deliver(args);
+                };
+                // Reserve delivery before admitting native work. If native
+                // validation/admission throws, no callback or timer survives.
+                const timer = schedule(check, 1);
+                try { jobId = __pi_reflect_apply_primordial(native, undefined, args); }
+                catch (error) {
+                    settled = true;
+                    clear(timer);
+                    throw error;
+                }
+            },
+            resetCallbacks(secret) {
+                __pi_require_bridge_secret(secret);
+                callbackEpoch++;
+            },
+        });
+    })(),
+    writable: false, configurable: false, enumerable: false,
+});
 
 // Filesystem pollers capture this narrow capability before extension code can
 // replace global timers. It captures the caller's existing timer authority;
@@ -35128,6 +35253,8 @@ mod tests {
     /// filesystem bytes by eliminating adapter-side chunk decoding. The
     /// filesystem literal already had 311 bytes of receipt drift at 7ddfa2ac;
     /// only the two deliberately changed modules are re-pinned here.
+    /// Both the bridge and coding-agent module embed the shared session
+    /// projection used for active history and per-entry paging stats (#297).
     const JS_SOURCE_RECEIPTS: &[(&str, usize, &str)] = &[
         // Tee failures now reach idle consumers, and both cancellation callers
         // retain source cleanup ownership. Subsequent bridge updates added
@@ -35139,8 +35266,8 @@ mod tests {
         // active native codec and any backpressured write acknowledgement.
         (
             BRIDGE_RECEIPT,
-            335_382,
-            "52b538dd6a64ce207435f116bcc96e01428a11d36a41b8298208b8ee5afc4385",
+            343_622,
+            "62b63e4e1be712e3fad4a110bdf4516d62878a1bfc13740fa9bb901d36aa1197",
         ),
         // Demand-driven file reads add byte ranges and owned descriptor cleanup.
         // Incremental write acknowledgements, descriptor ownership and amortized
@@ -35157,8 +35284,8 @@ mod tests {
         // Exact-source diagnostics cover these edits; native DSR is pending.
         (
             "node:fs",
-            130_323,
-            "cae90abee210aab1510efbc74c3e7095b967205b7db9d60b3e6765d997a6752d",
+            130_767,
+            "bfc74edd19a8f8b389e433e5d39fc92053df84777cf2fb4261ead47412a9401e",
         ),
         // Recursive chokidar adapters reuse the admitted polling lifecycle.
         // The bridge adds a read-only reset generation and scheduler clock;
@@ -35220,11 +35347,12 @@ mod tests {
             10_729,
             "7bcbb6042260ce33b7be96e3fd4dc8c4a752898c4af9fda74483d29d73442ff9",
         ),
-        // Re-pinned with native tool factory execution + bash spawnHook support.
+        // Role-aware paging estimates count content without serializing image
+        // encodings, signatures or tool-result details (#297).
         (
             "@mariozechner/pi-coding-agent",
-            35_556,
-            "7b5b12ab8fdd09329c596a28947243bdb59455e3cf07ad748c0ed7d6b3a2fb2d",
+            38_955,
+            "a23118048880902d02abd209101b0803573b32381ac8d42b839e7d8cec95ebf8",
         ),
         (
             "@mariozechner/pi-tui",
@@ -36565,6 +36693,99 @@ mod tests {
         });
     }
 
+    #[test]
+    fn context_paging_counts_content_without_image_encodings_or_message_metadata() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
+                .await
+                .expect("create runtime");
+            runtime
+                .eval(
+                    r#"
+                    globalThis.tokenEstimateProbe = { done: false };
+                    (async () => {
+                        const mod = await import("@earendil-works/pi-coding-agent");
+                        const legacy = await import("@mariozechner/pi-coding-agent");
+                        const large = "encoded".repeat(40000);
+                        const assistant = Object.freeze({
+                            role: "assistant",
+                            content: [
+                                { type: "text", text: "abcd", textSignature: large },
+                                { type: "thinking", thinking: "12345678", thinkingSignature: large },
+                                { type: "toolCall", id: large, name: "read", arguments: { q: "x" } },
+                                { type: "redactedThinking", data: large },
+                            ],
+                            usage: { input: 1000000, output: 1000000, totalTokens: 2000000 },
+                            stopReason: "toolUse",
+                            timestamp: 123,
+                        });
+                        const metadata = {
+                            role: "toolResult", content: [{ type: "text", text: "read" }],
+                            get details() { throw new Error("details are outside the model context"); },
+                            toJSON() { throw new Error("whole-message serialization is not token counting"); },
+                        };
+                        const messages = [
+                            { role: "user", content: "" },
+                            { role: "user", content: "abcde" },
+                            { role: "user", content: "😀😀😀" },
+                            { role: "assistant", content: [] },
+                            assistant,
+                            { role: "custom", content: [{ type: "text", text: "abcd" }], details: large },
+                            metadata,
+                            { role: "bashExecution", command: "ls", output: "file", truncated: true },
+                            { role: "branchSummary", summary: "12345", fromId: large },
+                            { role: "compactionSummary", summary: "12345", tokensBefore: 1000000 },
+                            { role: "system", content: "abcd",
+                              sections: { identity: "efgh", rules: "ijkl", empty: "" },
+                              toolsAdded: [{ name: "t" }], toolsRemoved: [large] },
+                            { role: "unknown", content: large },
+                        ];
+                        globalThis.tokenEstimateProbe.counts = messages.map(mod.estimateTokens);
+                        globalThis.tokenEstimateProbe.imageCosts = ["user", "custom", "toolResult"]
+                            .flatMap(role => ["", "data", large].map(data => mod.estimateTokens({
+                                role, content: [
+                                    { type: "text", text: "abcd" },
+                                    { type: "image", mimeType: "image/png", data },
+                                ],
+                            })));
+                        globalThis.tokenEstimateProbe.textCosts = [0, 1, 4, 5, 8, 9]
+                            .map(length => mod.estimateTokens({ role: "user", content: "x".repeat(length) }));
+                        globalThis.tokenEstimateProbe.emptyEntryCosts = [
+                            ...["system", "user", "assistant", "toolResult"].map(role => ({
+                                type: "message", message: { role, content: null },
+                            })),
+                            { type: "custom_message", customType: "note", display: false },
+                        ].flatMap(mod.sessionEntryToContextMessages).map(mod.estimateTokens);
+                        globalThis.tokenEstimateProbe.exports = [
+                            mod.default.estimateTokens(assistant),
+                            legacy.estimateTokens(assistant),
+                            legacy.default.estimateTokens(metadata),
+                        ];
+                    })().catch(error => { globalThis.tokenEstimateProbe.error = String(error); })
+                        .finally(() => { globalThis.tokenEstimateProbe.done = true; });
+                    "#,
+                )
+                .await
+                .expect("schedule paging token estimates");
+            drain_until_idle(&runtime, &clock).await;
+            let probe = get_global_json(&runtime, "tokenEstimateProbe").await;
+            assert_eq!(probe["done"], json!(true), "{probe}");
+            assert_eq!(probe["error"], serde_json::Value::Null, "{probe}");
+            // Role-aware costs use UTF-16 text length and 1,200 tokens per image.
+            // The assistant costs 4 text + 8 thinking + 4 tool-name + 9 argument
+            // characters. Its identifiers, signatures and usage have no weight.
+            assert_eq!(
+                probe["counts"],
+                json!([0, 2, 2, 0, 7, 1, 1, 2, 2, 2, 7, 0])
+            );
+            assert_eq!(probe["imageCosts"], json!(vec![1201; 9]));
+            assert_eq!(probe["textCosts"], json!([0, 1, 1, 2, 2, 3]));
+            assert_eq!(probe["emptyEntryCosts"], json!([0, 0, 0, 0, 0]));
+            assert_eq!(probe["exports"], json!([7, 7, 1]));
+        });
+    }
+
     // ── gh #167 / bd-9wkml: convertToLlm + buildSessionContext ports ─────
 
     #[test]
@@ -36668,6 +36889,78 @@ mod tests {
                 json!(
                     "The conversation history before this point was compacted into the following summary:\n\n<summary>\nold history\n</summary>"
                 )
+            );
+        });
+    }
+
+    #[test]
+    fn context_paging_projects_entries_without_mutating_saved_history() {
+        futures::executor::block_on(async {
+            let clock = Arc::new(DeterministicClock::new(0));
+            let runtime = PiJsRuntime::with_clock(Arc::clone(&clock))
+                .await
+                .expect("create runtime");
+            runtime
+                .eval(
+                    r#"
+                    globalThis.pagingProjection = {};
+                    (async () => {
+                        const mod = await import("@earendil-works/pi-coding-agent");
+                        const legacy = await import("@mariozechner/pi-coding-agent");
+                        const convert = mod.sessionEntryToContextMessages;
+                        const message = { role: "user", content: "keep me" };
+                        const timestamp = "1970-01-01T00:00:02Z";
+                        const systemMessage = { role: "system", content: "current" };
+                        const saved = [
+                            { type: "message", id: "1", message },
+                            { type: "message", id: "2", parentId: "1", message: { role: "system", content: "old" } },
+                            { type: "message", id: "3", parentId: "2", message: { role: "assistant", content: [] } },
+                            { type: "compaction", id: "4", parentId: "3", timestamp, firstKeptEntryId: "1",
+                              summary: "earlier", tokensBefore: 210, systemMessage },
+                            { type: "context_edit", id: "5", parentId: "4", targetId: "1", replacement: null },
+                            { type: "context_edit", id: "6", parentId: "5", targetId: "3", replacement: { content: "new" } },
+                        ];
+                        const before = JSON.stringify(saved);
+                        const projection = mod.buildSessionProjection(saved);
+                        const missing = ["system", "user", "assistant", "toolResult"].map(role =>
+                            convert({ type: "message", message: { role, content: null } })[0].content
+                        );
+                        globalThis.pagingProjection = {
+                            identity: convert(saved[0])[0] === message &&
+                                legacy.default.sessionEntryToContextMessages(saved[0])[0] === message &&
+                                projection.entries[1].sourceEntry === saved[0],
+                            missing,
+                            other: [
+                                { type: "custom", data: "state" },
+                                { type: "branch_summary", summary: "" },
+                                { type: "branch_summary", summary: "branch", fromId: "root", timestamp },
+                                { type: "custom_message", customType: "note", display: false, details: { n: 5 }, timestamp },
+                            ].flatMap(convert),
+                            messages: projection.messages,
+                            counts: projection.entries.map(e => e.messages.length),
+                            unchanged: JSON.stringify(saved) === before,
+                        };
+                    })().catch(e => { globalThis.pagingProjection.error = String(e); });
+                    "#,
+                )
+                .await
+                .expect("schedule projection");
+            drain_until_idle(&runtime, &clock).await;
+            assert_eq!(
+                get_global_json(&runtime, "pagingProjection").await,
+                json!({
+                    "identity": true, "unchanged": true, "missing": ["", [], [], []],
+                    "other": [
+                        {"role":"branchSummary", "summary":"branch", "fromId":"root", "timestamp":2000},
+                        {"role":"custom", "customType":"note", "display":false, "details":{"n":5}, "timestamp":2000, "content":[]}
+                    ],
+                    "messages": [
+                        {"role":"system", "content":"current"},
+                        {"role":"compactionSummary", "summary":"earlier", "tokensBefore":210, "timestamp":2000},
+                        {"role":"assistant","content":[{"type":"text","text":"new"}]}
+                    ],
+                    "counts": [2, 0, 1, 0, 0]
+                })
             );
         });
     }

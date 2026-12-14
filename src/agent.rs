@@ -5291,8 +5291,10 @@ impl Agent {
     async fn dispatch_context_event(
         &self,
         messages: &[Message],
+        tools: &[ToolDef],
+        system_prompt: Option<&str>,
         abort: Option<&AbortSignal>,
-    ) -> Option<Vec<Message>> {
+    ) -> Option<std::ops::ControlFlow<(), Vec<Message>>> {
         if abort.is_some_and(AbortSignal::is_aborted) {
             return None;
         }
@@ -5312,8 +5314,25 @@ impl Agent {
                 window,
             )
         });
-        let response =
-            extensions.dispatch_context_with_usage(payload, usage, EXTENSION_EVENT_TIMEOUT_MS);
+        // Use precisely the schemas admitted for this request, including
+        // promoted and MCP tools. Paging budgets these alongside the prompt.
+        let request_tools = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                })
+            })
+            .collect();
+        let response = extensions.dispatch_context_with_usage(
+            payload,
+            usage,
+            request_tools,
+            system_prompt.unwrap_or_default().to_owned(),
+            EXTENSION_EVENT_TIMEOUT_MS,
+        );
         // Context hooks run before provider admission, but can own pending
         // hostcalls just like input and readiness hooks. Dropping the dispatch
         // cancels that actor work; the caller then finalizes the aborted turn.
@@ -5335,6 +5354,9 @@ impl Agent {
         .ok()?;
 
         let value = response?;
+        if value.get("__pi_context_aborted") == Some(&Value::Bool(true)) {
+            return Some(std::ops::ControlFlow::Break(()));
+        }
 
         if value.is_null() {
             return None;
@@ -5349,11 +5371,11 @@ impl Agent {
         };
 
         if messages_value.is_null() {
-            return Some(Vec::new());
+            return Some(std::ops::ControlFlow::Continue(Vec::new()));
         }
 
         match deserialize_context_hook_messages(messages_value, messages) {
-            Ok(messages) => Some(messages),
+            Ok(messages) => Some(std::ops::ControlFlow::Continue(messages)),
             Err(err) => {
                 tracing::warn!("context extension hook returned invalid messages: {err}");
                 None
@@ -5752,6 +5774,26 @@ impl Agent {
         Arc::unwrap_or_clone(shared)
     }
 
+    fn abort_before_provider(&mut self, on_event: &AgentEventHandler) -> AssistantStreamAttempt {
+        let abort_arc = Arc::new(self.build_abort_message(None));
+        on_event(AgentEvent::MessageStart {
+            message: Message::Assistant(Arc::clone(&abort_arc)),
+        });
+        self.messages.push(Message::Assistant(Arc::clone(&abort_arc)));
+        on_event(AgentEvent::MessageUpdate {
+            message: Message::Assistant(Arc::clone(&abort_arc)),
+            assistant_message_event: AssistantMessageEvent::Error {
+                reason: StopReason::Aborted,
+                error: Arc::clone(&abort_arc),
+            },
+        });
+        self.finalize_assistant_message(
+            Arc::try_unwrap(abort_arc).unwrap_or_else(|a| (*a).clone()),
+            on_event,
+            true,
+        )
+    }
+
     #[allow(clippy::too_many_lines)] // one provider stream attempt, consumed event by event
     async fn stream_assistant_attempt(
         &mut self,
@@ -5787,10 +5829,21 @@ impl Agent {
                 context.messages.to_vec(),
             )
         };
-        let mut messages = self
-            .dispatch_context_event(&base_messages, abort.as_ref())
+        let mut messages = match self
+            .dispatch_context_event(
+                &base_messages,
+                &tools,
+                system_prompt.as_deref(),
+                abort.as_ref(),
+            )
             .await
-            .unwrap_or(base_messages);
+        {
+            Some(std::ops::ControlFlow::Break(())) => {
+                return Ok(self.abort_before_provider(&on_event));
+            }
+            Some(std::ops::ControlFlow::Continue(messages)) => messages,
+            None => base_messages,
+        };
         // Context hooks can return new native image blocks. Enforce the active
         // model's policy on the final request as well as the history projection;
         // the durable messages keep their bytes for later vision-model turns.
@@ -5819,24 +5872,7 @@ impl Agent {
         if checkpoint_cx.checkpoint().is_err()
             || abort.as_ref().is_some_and(AbortSignal::is_aborted)
         {
-            let abort_arc = Arc::new(self.build_abort_message(None));
-            on_event(AgentEvent::MessageStart {
-                message: Message::Assistant(Arc::clone(&abort_arc)),
-            });
-            self.messages
-                .push(Message::Assistant(Arc::clone(&abort_arc)));
-            on_event(AgentEvent::MessageUpdate {
-                message: Message::Assistant(Arc::clone(&abort_arc)),
-                assistant_message_event: AssistantMessageEvent::Error {
-                    reason: StopReason::Aborted,
-                    error: Arc::clone(&abort_arc),
-                },
-            });
-            return Ok(self.finalize_assistant_message(
-                Arc::try_unwrap(abort_arc).unwrap_or_else(|a| (*a).clone()),
-                &on_event,
-                true,
-            ));
+            return Ok(self.abort_before_provider(&on_event));
         }
 
         let request_started_at = Instant::now();
@@ -8477,6 +8513,25 @@ struct CompactionInstallGuard {
     abort: Option<AbortSignal>,
 }
 
+/// Describe the request to extension hooks independently of UI progress text.
+/// Explicit commands, including shake and handoff, remain manual requests.
+#[derive(Clone, Copy)]
+pub(crate) enum ExtensionCompactionReason {
+    Manual,
+    Threshold,
+    Overflow,
+}
+
+impl ExtensionCompactionReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Threshold => "threshold",
+            Self::Overflow => "overflow",
+        }
+    }
+}
+
 /// An acknowledged source stays active across turns, but neither a new account
 /// nor a replacement Session may inherit that source's initialization receipt.
 struct InitializedCostJournal {
@@ -8525,6 +8580,8 @@ pub struct AgentSession {
     /// runners that own the session (RPC loop, classic TUI) use it to pick up
     /// servers extensions register after startup (`registerMcpServer`).
     mcp_manager: Option<Arc<crate::mcp::McpManager>>,
+    /// Host admission applies only to the project for which it was established.
+    extension_trusted_project: Option<std::path::PathBuf>,
     extensions_is_streaming: Arc<AtomicBool>,
     extensions_is_compacting: Arc<AtomicBool>,
     extensions_turn_active: Arc<AtomicBool>,
@@ -15591,6 +15648,166 @@ mod extensions_integration_tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn paging_hook_vetoes_automatic_compaction_without_blocking_manual_requests() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("workspace");
+            let entry = directory.path().join("paging-compaction.mjs");
+            std::fs::write(
+                &entry,
+                r"
+                export default function(pi) {
+                    const seen = [];
+                    pi.registerCommand('paging-compaction-events', { handler: () => seen });
+                    pi.on('session_before_compact', async (event) => {
+                        seen.push({ reason: event.reason, willRetry: event.willRetry });
+                        // The cancellation condition used by pi-context-paging 0.3.12.
+                        if (event.reason === 'threshold' || event.reason === 'overflow') {
+                            return { cancel: true };
+                        }
+                        return { compaction: {
+                            summary: 'explicit manual summary',
+                            firstKeptEntryId: event.preparation.firstKeptEntryId,
+                            tokensBefore: event.preparation.tokensBefore
+                        }};
+                    });
+                }
+                ",
+            )
+            .expect("write paging compaction hook");
+            let mut stored = Session::in_memory();
+            stored.header.provider = Some("capturing-provider".to_string());
+            stored.header.model_id = Some("capture-model".to_string());
+            stored.append_message(SessionMessage::User {
+                content: UserContent::Text("old request".to_string()),
+                timestamp: Some(0),
+            });
+            stored.append_message(SessionMessage::Assistant {
+                message: AssistantMessage {
+                    content: vec![ContentBlock::Text(TextContent::new(
+                        "recoverable archive context ".repeat(128),
+                    ))],
+                    provider: "capturing-provider".to_string(),
+                    model: "capture-model".to_string(),
+                    usage: Usage {
+                        total_tokens: 80_000,
+                        ..Usage::default()
+                    },
+                    ..AssistantMessage::default()
+                },
+            });
+            stored.append_message(SessionMessage::User {
+                content: UserContent::Text("retained recent turn".to_string()),
+                timestamp: Some(0),
+            });
+            let original_messages = stored.to_messages_for_current_path();
+            let calls = Arc::new(StdMutex::new(Vec::new()));
+            let mut agent = Agent::new(
+                Arc::new(PiAiCaptureProvider {
+                    calls: Arc::clone(&calls),
+                }),
+                ToolRegistry::new(&[], directory.path(), None),
+                AgentConfig::default(),
+            );
+            agent.replace_messages(original_messages.clone());
+            let session = Arc::new(Mutex::new(stored));
+            let mut agent_session = AgentSession::new(
+                agent,
+                Arc::clone(&session),
+                false,
+                ResolvedCompactionSettings {
+                    enabled: true,
+                    threshold_tokens: Some(2_000),
+                    keep_recent_tokens: 1,
+                    ..ResolvedCompactionSettings::default()
+                },
+            );
+            agent_session
+                .enable_extensions(&[], directory.path(), None, &[entry])
+                .await
+                .expect("enable paging compaction hook");
+            let cx = crate::agent_cx::AgentCx::for_request();
+            let source = {
+                let stored = session.lock(cx.cx()).await.expect("stored session");
+                SessionEditSnapshot::capture(&stored).expect("source snapshot")
+            };
+            for overflow in [false, true] {
+                if overflow {
+                    let error = agent_session
+                        .compact_after_context_overflow(&AbortHandle::new().1, |_| {})
+                        .await
+                        .expect_err("paging vetoes overflow compaction");
+                    assert!(error.to_string().contains("Compaction cancelled"), "{error}");
+                } else {
+                    agent_session
+                        .maybe_compact(Arc::new(|_| {}), None)
+                        .await
+                        .expect("paging skips threshold compaction");
+                }
+                {
+                    let stored = session.lock(cx.cx()).await.expect("stored session");
+                    assert_eq!(
+                        source,
+                        SessionEditSnapshot::capture(&stored).expect("unchanged history"),
+                        "automatic compaction must preserve recoverable history",
+                    );
+                }
+                assert_eq!(
+                    serde_json::to_value(agent_session.agent.messages()).unwrap(),
+                    serde_json::to_value(&original_messages).unwrap(),
+                );
+                assert!(calls.lock().expect("summary requests").is_empty());
+                assert!(
+                    !agent_session
+                        .extensions_is_compacting
+                        .load(Ordering::SeqCst)
+                );
+            }
+
+            // An explicit user compaction remains available while paging is enabled.
+            assert!(
+                agent_session
+                    .compact_now(None, |_| {})
+                    .await
+                    .expect("manual compaction remains available")
+            );
+            let manager = agent_session
+                .extensions
+                .as_ref()
+                .expect("extensions")
+                .manager();
+            assert_eq!(
+                manager
+                    .execute_command("paging-compaction-events", "", 5_000)
+                    .await
+                    .expect("observe native compaction reasons"),
+                json!([
+                    {"reason": "threshold", "willRetry": false},
+                    {"reason": "overflow", "willRetry": true},
+                    {"reason": "manual", "willRetry": false}
+                ]),
+            );
+            {
+                let stored = session.lock(cx.cx()).await.expect("stored session");
+                assert_eq!(
+                    stored
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            matches!(entry, crate::session::SessionEntry::Compaction(compaction)
+                                if compaction.summary == "explicit manual summary")
+                        })
+                        .count(),
+                    1,
+                );
+            }
+            assert!(calls.lock().expect("summary requests").is_empty());
+            assert!(manager.shutdown(Duration::from_secs(5)).await);
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn ordered_automatic_compaction_rejects_hook_replacements_but_manual_accepts_them() {
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         runtime.block_on(async {
@@ -21267,6 +21484,56 @@ mod abort_tests {
     }
 
     #[test]
+    fn paging_can_abort_before_provider_admission_using_the_live_tool_schema() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().expect("extension directory");
+            let entry = directory.path().join("context-budget.mjs");
+            std::fs::write(
+                &entry,
+                r#"
+                export default function init(pi) {
+                    pi.on("context", async (_event, ctx) => {
+                        await Promise.resolve();
+                        const active = new Set(pi.getActiveTools());
+                        const read = pi.getAllTools().find(t => t.name === "read");
+                        if (active.has("read") && read?.parameters?.properties?.path &&
+                            typeof ctx.getSystemPrompt() === "string") {
+                            ctx.abort();
+                        }
+                    });
+                    pi.on("context", () => ({ messages: [] }));
+                }
+                "#,
+            )
+            .unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let agent = Agent::new(
+                Arc::new(CountingProvider {
+                    calls: Arc::clone(&calls),
+                }),
+                ToolRegistry::new(&["read"], directory.path(), None),
+                AgentConfig::default(),
+            );
+            let mut session = AgentSession::new(
+                agent,
+                Arc::new(Mutex::new(Session::in_memory())),
+                false,
+                ResolvedCompactionSettings::default(),
+            );
+            session
+                .enable_extensions(&["read"], directory.path(), None, &[entry])
+                .await
+                .expect("load budget hook");
+            let message = session.run_text("check budget".into(), |_| {}).await.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert_eq!(message.stop_reason, StopReason::Aborted);
+            let manager = session.agent.extensions.as_ref().unwrap();
+            assert!(manager.shutdown(Duration::from_secs(5)).await);
+        });
+    }
+
+    #[test]
     fn abort_then_resume_preserves_session_history() {
         let runtime = RuntimeBuilder::current_thread()
             .build()
@@ -23206,6 +23473,10 @@ impl AgentExtensionSession {
 
 #[async_trait]
 impl crate::extensions::ExtensionSession for AgentExtensionSession {
+    async fn prepare_history(&self) -> Result<()> {
+        <SessionHandle as crate::extensions::ExtensionSession>::prepare_history(&self.handle).await
+    }
+
     async fn get_state(&self) -> Value {
         let (steering_mode, follow_up_mode) = self.current_queue_modes();
         let mut state =
@@ -23738,6 +24009,7 @@ impl AgentSession {
             extensions: None,
             extension_startup_timeout_ms: EXTENSION_STARTUP_EVENT_TIMEOUT_MS,
             mcp_manager: None,
+            extension_trusted_project: None,
             extensions_is_streaming: Arc::new(AtomicBool::new(false)),
             extensions_is_compacting: Arc::new(AtomicBool::new(false)),
             extensions_turn_active: Arc::new(AtomicBool::new(false)),
@@ -27086,7 +27358,13 @@ impl AgentSession {
             let compacting_guard = AtomicBoolGuard::activate(&self.extensions_is_compacting);
 
             let before_outcome = match self
-                .dispatch_before_compact(&prep, &entries, None, abort)
+                .dispatch_before_compact(
+                    &prep,
+                    &entries,
+                    ExtensionCompactionReason::Threshold,
+                    None,
+                    abort,
+                )
                 .await
             {
                 Ok(outcome) => outcome,
@@ -27897,6 +28175,11 @@ impl AgentSession {
                 .dispatch_before_compact(
                     &prep,
                     &entries,
+                    if overflow {
+                        ExtensionCompactionReason::Overflow
+                    } else {
+                        ExtensionCompactionReason::Manual
+                    },
                     handoff.map(|(focus, _)| focus).or(instructions),
                     abort,
                 )
@@ -28128,6 +28411,12 @@ impl AgentSession {
                 |cfg| cfg.resolve_extension_policy(None),
             )
         })
+    }
+
+    /// Supply the host's project settings decision before extension startup.
+    /// Embedded sessions without a decision default to global settings only.
+    pub fn set_extension_project_trust(&mut self, cwd: &std::path::Path, trusted: bool) {
+        self.extension_trusted_project = trusted.then(|| cwd.to_path_buf());
     }
 
     pub async fn enable_extensions(
@@ -28396,6 +28685,7 @@ impl AgentSession {
         if let Some(handler) = host.ui_handler {
             manager.set_ui_handler(handler);
         }
+        manager.set_project_trusted(self.extension_trusted_project.as_deref() == Some(cwd));
         manager.set_policy_prompt_persistence(host.persist_permission_decisions);
         tools
             .snapshot()
@@ -29346,6 +29636,7 @@ impl AgentSession {
         &self,
         preparation: &compaction::CompactionPreparation,
         branch_entries: &[crate::session::SessionEntry],
+        reason: ExtensionCompactionReason,
         custom_instructions: Option<&str>,
         abort: Option<&AbortSignal>,
     ) -> BoxFuture<'static, Result<SessionBeforeCompactOutcome>> {
@@ -29367,6 +29658,14 @@ impl AgentSession {
         let mut payload = serde_json::Map::new();
         payload.insert("preparation".to_string(), prep_value);
         payload.insert("branchEntries".to_string(), branch_entries_value);
+        payload.insert(
+            "reason".to_string(),
+            Value::String(reason.as_str().to_string()),
+        );
+        payload.insert(
+            "willRetry".to_string(),
+            Value::Bool(matches!(reason, ExtensionCompactionReason::Overflow)),
+        );
         if let Some(custom_instructions) = custom_instructions {
             payload.insert(
                 "customInstructions".to_string(),
