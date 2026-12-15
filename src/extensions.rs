@@ -10,8 +10,8 @@ use crate::connectors::http::HttpConnector;
 use crate::error::{Error, Result};
 use crate::extension_events::{ToolCallEventResult, ToolResultEventResult};
 use crate::extensions_js::{
-    ExtensionRepairEvent, ExtensionToolDef, HostcallKind, HostcallRequest, PiJsRuntime,
-    PiJsRuntimeConfig, js_to_json, json_to_js,
+    ExtensionRepairEvent, ExtensionToolDef, HostcallKind, HostcallRequest, ModuleResolutionSnapshot,
+    PiJsRuntime, PiJsRuntimeConfig, js_to_json, json_to_js,
 };
 use crate::hostcall_amac::AmacBatchExecutor;
 #[cfg(test)]
@@ -11924,6 +11924,11 @@ enum JsRuntimeCommand {
         deadline: Instant,
         reply: oneshot::Sender<Vec<ExtensionRepairEvent>>,
     },
+    /// Read bounded, non-draining module-resolution evidence.
+    ModuleResolutionSnapshot {
+        deadline: Instant,
+        reply: oneshot::Sender<Result<ModuleResolutionSnapshot>>,
+    },
     /// Reset every realm and remove all shards from actor routing.
     ///
     /// The next load is always a cold transactional rebuild; no realm-local
@@ -12540,10 +12545,54 @@ pub struct JsExtensionRuntimeHandle {
     /// with the manager-side static-registration fallback so every
     /// conformance-only behavior observes the same per-runtime decision.
     compat_scan_mode: bool,
-    /// Receives `()` when the runtime thread exits its event loop.
-    /// Wrapped in `Arc<Mutex<Option<_>>>` so only the first `shutdown()`
-    /// caller actually awaits the signal.
-    exit_signal: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    /// Every shutdown caller observes the same confirmed actor exit. The
+    /// receiver stays owned by the handle when a waiter times out or drops.
+    exit_signal: Arc<JsRuntimeExitSignal>,
+}
+
+struct JsRuntimeExitSignal {
+    receiver: futures::lock::Mutex<oneshot::Receiver<()>>,
+    confirmed: AtomicBool,
+}
+
+impl JsRuntimeExitSignal {
+    fn new(receiver: oneshot::Receiver<()>) -> Arc<Self> {
+        Arc::new(Self {
+            receiver: futures::lock::Mutex::new(receiver),
+            confirmed: AtomicBool::new(false),
+        })
+    }
+
+    async fn wait(&self) -> bool {
+        if self.confirmed.load(StdOrdering::Acquire) {
+            return true;
+        }
+        // Borrow the retained receiver in place. Dropping this wait releases
+        // the mutex without losing the receipt; another caller can retry.
+        let mut receiver = self.receiver.lock().await;
+        if self.confirmed.load(StdOrdering::Acquire) {
+            return true;
+        }
+        let cx = Cx::for_request();
+        let confirmed = match receiver.recv(&cx).await {
+            Ok(()) => true,
+            Err(oneshot::RecvError::Cancelled) => false,
+            Err(error) => {
+                // The sender belongs to the actor. Its destruction also
+                // confirms exit, unlike cancellation of this receiver.
+                tracing::warn!(
+                    event = "extension_runtime.shutdown_exit_signal_dropped",
+                    %error,
+                    "JS extension runtime exit signal channel closed before ack"
+                );
+                true
+            }
+        };
+        if confirmed {
+            self.confirmed.store(true, StdOrdering::Release);
+        }
+        confirmed
+    }
 }
 
 impl Clone for JsExtensionRuntimeHandle {
@@ -12743,6 +12792,7 @@ impl JsExtensionRuntimeHandle {
                 }
 
                 let mut shard_set = JsRuntimeShardSet::default();
+                let mut failed_module_resolutions = ModuleResolutionSnapshot::default();
 
                 while !actor_lifecycle.is_stopped() {
                     // Commands, especially lifecycle operations, take priority
@@ -12812,6 +12862,8 @@ impl JsExtensionRuntimeHandle {
                             let fingerprint_short =
                                 short_warm_pool_fingerprint(&load_fingerprint).to_string();
                             let next_provider_stream_id = shard_set.next_provider_stream_id;
+                            let candidate_observations =
+                                Rc::new(RefCell::new(ModuleResolutionSnapshot::default()));
                             let build_result = timeout(
                                 wall_now(),
                                 Duration::from_millis(timeout_ms),
@@ -12822,9 +12874,18 @@ impl JsExtensionRuntimeHandle {
                                     &specs,
                                     origin.as_ref(),
                                     deadline,
+                                    Rc::clone(&candidate_observations),
                                 )),
                             )
                             .await;
+                            // Build guards capture observations even when the
+                            // timeout drops a partially loaded candidate. Keep
+                            // them until this candidate is actually installed;
+                            // a closed reply or expired cleanup budget can also
+                            // abandon an otherwise successful build.
+                            failed_module_resolutions =
+                                std::mem::take(&mut *candidate_observations.borrow_mut());
+                            failed_module_resolutions.complete = false;
                             let result = match build_result {
                                 Err(_) => Err(Error::extension(
                                     "JS extension runtime load expired during actor execution",
@@ -12892,6 +12953,8 @@ impl JsExtensionRuntimeHandle {
                                         shard.provider_generation = Some(provider_generation);
                                     }
                                     shard_set = candidate;
+                                    failed_module_resolutions =
+                                        ModuleResolutionSnapshot::default();
                                     tracing::info!(
                                         event = "extension_runtime.shards.reload",
                                         reload_mode = "cold_transactional",
@@ -13557,6 +13620,31 @@ impl JsExtensionRuntimeHandle {
                                 .collect();
                             let _ = reply.send(&cx, events);
                         }
+                        JsRuntimeCommand::ModuleResolutionSnapshot { deadline, reply } => {
+                            if reply.is_closed() {
+                                continue;
+                            }
+                            let result = (|| {
+                                js_runtime_remaining_timeout_ms(
+                                    deadline,
+                                    "module-resolution query",
+                                )?;
+                                let mut snapshot = failed_module_resolutions.clone();
+                                for shard in &shard_set.shards {
+                                    js_runtime_remaining_timeout_ms(
+                                        deadline,
+                                        "module-resolution query",
+                                    )?;
+                                    snapshot.merge(shard.runtime.module_resolution_snapshot());
+                                }
+                                js_runtime_remaining_timeout_ms(
+                                    deadline,
+                                    "module-resolution query",
+                                )?;
+                                Ok(snapshot)
+                            })();
+                            let _ = reply.send(&cx, result);
+                        }
                         JsRuntimeCommand::ResetTransientState { deadline, reply } => {
                             if reply.is_closed() {
                                 continue;
@@ -13568,6 +13656,10 @@ impl JsExtensionRuntimeHandle {
                                 continue;
                             }
                             let result = scrub_and_drop_runtime_shards(&mut shard_set, &warm_pool).await;
+                            // The reset gate drops every realm even when its
+                            // scrub report contains errors. No candidate or
+                            // active-load history belongs to the reset actor.
+                            failed_module_resolutions = ModuleResolutionSnapshot::default();
                             let _ = reply.send(&cx, result);
                         }
                         #[cfg(test)]
@@ -13607,7 +13699,7 @@ impl JsExtensionRuntimeHandle {
             runtime_owner_lifetime: Some(runtime_owner_lifetime),
             manager_ref,
             compat_scan_mode,
-            exit_signal: Arc::new(Mutex::new(Some(exit_rx))),
+            exit_signal: JsRuntimeExitSignal::new(exit_rx),
         })
     }
 
@@ -13642,15 +13734,7 @@ impl JsExtensionRuntimeHandle {
             .map(SessionActionOriginSource::capture)
     }
 
-    /// Request the JS runtime thread to shut down gracefully.
-    ///
-    /// Signals shutdown and waits up to `budget` for the thread
-    /// to exit its event loop.  Returns `true` if the runtime exited
-    /// within the budget.
-    pub async fn shutdown(&self, budget: Duration) -> bool {
-        let cx = Cx::for_request();
-        let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
-
+    fn request_shutdown(&self) {
         // Stop is a latch, not an ordinary queued command. In particular,
         // waiting to send into a full queue must not consume an unbounded
         // amount of time before the cleanup budget starts.
@@ -13659,33 +13743,18 @@ impl JsExtensionRuntimeHandle {
         } else {
             let _ = self.sender.try_send(JsRuntimeCommand::Shutdown);
         }
+    }
 
-        // Take the exit signal — only the first caller can await it.
-        let exit_rx = {
-            let Ok(mut guard) = self.exit_signal.lock() else {
-                return false;
-            };
-            guard.take()
-        };
-
-        let Some(mut rx) = exit_rx else {
-            // Already shut down or another caller is waiting.
-            return true;
-        };
-
-        match timeout(wall_now(), budget, rx.recv(&cx)).await {
-            Ok(Ok(())) => true,
-            Ok(Err(err)) => {
-                // Sender dropped without explicit ack: runtime is gone, so cleanup is
-                // complete, but log for postmortem visibility.
-                tracing::warn!(
-                    event = "extension_runtime.shutdown_exit_signal_dropped",
-                    budget_ms,
-                    error = %err,
-                    "JS extension runtime exit signal channel closed before ack"
-                );
-                true
-            }
+    /// Request the JS runtime thread to shut down gracefully.
+    ///
+    /// Every caller waits for the same actor-exit acknowledgement, with its
+    /// own budget. A timeout or dropped wait does not consume that receipt or
+    /// let a concurrent caller mistake an in-progress shutdown for success.
+    pub async fn shutdown(&self, budget: Duration) -> bool {
+        self.request_shutdown();
+        let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+        match timeout(wall_now(), budget, self.exit_signal.wait()).await {
+            Ok(confirmed) => confirmed,
             Err(_) => {
                 tracing::warn!(
                     event = "extension_runtime.shutdown_timeout",
@@ -14265,6 +14334,54 @@ impl JsExtensionRuntimeHandle {
             return Vec::new();
         };
         reply_rx.recv(&cx).await.unwrap_or_default()
+    }
+
+    /// Read module-resolution evidence without draining it.
+    ///
+    /// Failed or interrupted candidate loads remain visible alongside active
+    /// shards until a fresh candidate is installed or the actor is reset.
+    /// Unavailable actor replies are errors, so missing evidence cannot appear
+    /// to be a complete ledger.
+    pub async fn module_resolution_snapshot(&self) -> Result<ModuleResolutionSnapshot> {
+        if self
+            .actor_lifecycle
+            .upgrade()
+            .is_none_or(|actor| actor.is_stopped())
+        {
+            return Err(Error::extension(
+                "JS extension runtime is shut down during module-resolution query",
+            ));
+        }
+        let timeout_ms = EXTENSION_QUERY_BUDGET_MS;
+        let deadline = js_runtime_request_deadline(timeout_ms);
+        let cx = cx_with_deadline(timeout_ms);
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        let command = JsRuntimeCommand::ModuleResolutionSnapshot {
+            deadline,
+            reply: reply_tx,
+        };
+        let fut = async move {
+            self.sender
+                .send(&cx, command)
+                .await
+                .map_err(|_| Error::extension("JS extension runtime channel closed"))?;
+            reply_rx
+                .recv(&cx)
+                .await
+                .map_err(|_| Error::extension("JS extension runtime task cancelled"))?
+        };
+
+        timeout(
+            wall_now(),
+            Duration::from_millis(timeout_ms),
+            box_send_future(fut),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::extension(format!(
+                "JS extension runtime module-resolution query timed out after {timeout_ms}ms"
+            )))
+        })
     }
 
     /// Fully reset every isolated extension realm's transient state.
@@ -15043,6 +15160,13 @@ fn js_extension_provenance(
     } else {
         JsExtensionProvenance::Directory(parent.to_path_buf())
     })
+}
+
+/// Resolve a file entry's source boundary using the same package declarations
+/// and independent-entry rules as runtime shard construction.
+pub(crate) fn js_extension_source_root(entry: &Path) -> Result<PathBuf> {
+    js_extension_provenance(entry, &mut JsPackageEntryCache::new())
+        .map(|provenance| provenance.filesystem_root())
 }
 
 #[derive(Debug)]
@@ -15875,6 +15999,22 @@ pub(crate) fn sanitize_extension_data_id(extension_id: &str) -> String {
     format!("{prefix}-{suffix}")
 }
 
+/// Keep candidate evidence alive across load errors and future cancellation.
+/// The extra runtime reference ensures its ledger is read before the realm is
+/// destroyed, regardless of which prepared or installed candidate owns it.
+struct JsModuleResolutionCaptureGuard {
+    runtime: Rc<PiJsRuntime>,
+    collected: Rc<RefCell<ModuleResolutionSnapshot>>,
+}
+
+impl Drop for JsModuleResolutionCaptureGuard {
+    fn drop(&mut self) {
+        self.collected
+            .borrow_mut()
+            .merge(self.runtime.module_resolution_snapshot());
+    }
+}
+
 async fn build_js_runtime_shards(
     warm_pool: &crate::extensions_js::WarmIsolatePool,
     policy: &ExtensionPolicy,
@@ -15882,6 +16022,7 @@ async fn build_js_runtime_shards(
     specs: &[JsExtensionLoadSpec],
     origin: Option<&SessionActionOrigin>,
     root_deadline: Instant,
+    resolution_observations: Rc<RefCell<ModuleResolutionSnapshot>>,
 ) -> Result<JsRuntimeShardSet> {
     let explicit_entry_paths = specs
         .iter()
@@ -15897,6 +16038,7 @@ async fn build_js_runtime_shards(
     let application_namespaces = collect_js_application_storage_namespaces(&grouped_specs);
 
     let mut prepared = Vec::with_capacity(shard_count);
+    let mut resolution_captures = Vec::with_capacity(shard_count);
     let mut application_roots_by_id = Vec::with_capacity(shard_count);
     let mut configuration_files_by_id = Vec::with_capacity(shard_count);
     let mut denied_application_roots = BTreeSet::new();
@@ -15938,6 +16080,11 @@ async fn build_js_runtime_shards(
             extension_id.clone(),
         )
         .await?;
+        let runtime = Rc::new(runtime);
+        resolution_captures.push(JsModuleResolutionCaptureGuard {
+            runtime: Rc::clone(&runtime),
+            collected: Rc::clone(&resolution_observations),
+        });
 
         // Resolve a namespace only in its owner's realm. A peer may have a
         // different env capability and therefore a different effective HOME;
@@ -16100,7 +16247,7 @@ async fn build_js_runtime_shards(
         candidate.shards.push(JsRuntimeShard {
             extension_id,
             tool_generation: Uuid::new_v4(),
-            runtime: Rc::new(runtime),
+            runtime,
             published_provider_specs: snapshot.providers.clone(),
             published_mcp_specs: snapshot.mcp_servers.clone(),
             published_command_specs: snapshot.slash_commands.clone(),
@@ -20445,7 +20592,7 @@ async fn prompt_capability_once(
     }
 }
 
-// NOTE: Superseded by resolve_shared_policy_prompt in dispatch_host_call_shared (bd-1uy.1.3).
+// NOTE: Superseded by resolve_extension_policy_prompt in dispatch_host_call_shared (bd-1uy.1.3).
 #[allow(dead_code, clippy::future_not_send)]
 async fn resolve_js_hostcall_policy_decision(
     host: &JsRuntimeHost,
@@ -20781,7 +20928,7 @@ pub async fn dispatch_host_call_shared(
         PolicyDecision::Deny => (PolicyDecision::Deny, policy_check.reason),
         PolicyDecision::Prompt => {
             // Check prompt cache, then prompt the user.
-            resolve_shared_policy_prompt(ctx, capability).await
+            resolve_extension_policy_prompt(ctx.manager.as_ref(), ctx.extension_id, capability).await
         }
     };
 
@@ -21575,16 +21722,15 @@ const fn extension_body_type_name(body: &ExtensionBody) -> &'static str {
 
 /// Resolve a policy `Prompt` decision using the extension manager cache + UI.
 #[allow(clippy::future_not_send)]
-async fn resolve_shared_policy_prompt(
-    ctx: &HostCallContext<'_>,
+async fn resolve_extension_policy_prompt(
+    manager: Option<&ExtensionManager>,
+    extension_id: Option<&str>,
     capability: &str,
 ) -> (PolicyDecision, String) {
     // Check prompt cache.
-    if let Some(ext_id) = ctx.extension_id
-        && let Some(allow) = ctx
-            .manager
-            .as_ref()
-            .and_then(|m| m.cached_policy_prompt_decision(ext_id, capability))
+    if let Some(ext_id) = extension_id
+        && let Some(allow) =
+            manager.and_then(|manager| manager.cached_policy_prompt_decision(ext_id, capability))
     {
         let decision = if allow {
             PolicyDecision::Allow
@@ -21600,11 +21746,11 @@ async fn resolve_shared_policy_prompt(
     }
 
     // Prompt the user via UI.
-    let Some(ref manager) = ctx.manager else {
+    let Some(manager) = manager else {
         return (PolicyDecision::Deny, "shutdown".to_string());
     };
 
-    let prompt_ext_id = ctx.extension_id.unwrap_or("<unknown>");
+    let prompt_ext_id = extension_id.unwrap_or("<unknown>");
     let outcome = prompt_capability_once(manager, prompt_ext_id, capability).await;
     let (decision, reason) = match outcome {
         CapabilityPromptOutcome::UserDecision {
@@ -21614,7 +21760,7 @@ async fn resolve_shared_policy_prompt(
         } => {
             let persistence_failed = remember_capability_prompt_decision(
                 manager,
-                ctx.extension_id,
+                extension_id,
                 capability,
                 allow,
                 persist,
@@ -21989,6 +22135,7 @@ async fn dispatch_shared_allowed_fast(
                 &call.call_id,
                 "read",
                 &call.params,
+                NativeToolPolicy::from_context(ctx),
             )
             .await
         }
@@ -21999,6 +22146,7 @@ async fn dispatch_shared_allowed_fast(
                 &call.call_id,
                 "write",
                 &call.params,
+                NativeToolPolicy::from_context(ctx),
             )
             .await
         }
@@ -22009,6 +22157,7 @@ async fn dispatch_shared_allowed_fast(
                 &call.call_id,
                 "edit",
                 &call.params,
+                NativeToolPolicy::from_context(ctx),
             )
             .await
         }
@@ -22019,6 +22168,7 @@ async fn dispatch_shared_allowed_fast(
                 &call.call_id,
                 "bash",
                 &call.params,
+                NativeToolPolicy::from_context(ctx),
             )
             .await
         }
@@ -22453,8 +22603,15 @@ async fn dispatch_shared_allowed_legacy(
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            dispatch_hostcall_tool(ctx.tools, ctx.js_runtime, &call.call_id, name, &call.params)
-                .await
+            dispatch_hostcall_tool(
+                ctx.tools,
+                ctx.js_runtime,
+                &call.call_id,
+                name,
+                &call.params,
+                NativeToolPolicy::from_context(ctx),
+            )
+            .await
         }
         "exec" => {
             let cmd = call
@@ -22848,6 +23005,56 @@ async fn dispatch_hostcall_with_runtime(
     host_result_to_outcome(result)
 }
 
+/// Extension capability authority for a native tool hostcall. Tool dispatch
+/// retains the caller's ordinary capability gate and checks stronger effects
+/// against this same extension identity before starting a backend.
+#[derive(Clone, Copy)]
+pub(crate) struct NativeToolPolicy<'a> {
+    pub policy: &'a ExtensionPolicy,
+    pub extension_id: Option<&'a str>,
+    pub manager: Option<&'a ExtensionManager>,
+}
+
+impl<'a> NativeToolPolicy<'a> {
+    fn from_context(ctx: &'a HostCallContext<'_>) -> Self {
+        Self {
+            policy: ctx.policy,
+            extension_id: ctx.extension_id,
+            manager: ctx.manager.as_ref(),
+        }
+    }
+}
+
+#[allow(clippy::future_not_send)]
+async fn native_read_capability_denial(
+    policy: NativeToolPolicy<'_>,
+    name: &str,
+    effects: crate::tools::ToolEffects,
+) -> Option<HostcallOutcome> {
+    for (required, capability) in [(effects.processes(), "exec"), (effects.networks(), "http")] {
+        if !required {
+            continue;
+        }
+        let check = policy.policy.evaluate_for(capability, policy.extension_id);
+        let (decision, reason) = match check.decision {
+            PolicyDecision::Prompt => {
+                resolve_extension_policy_prompt(policy.manager, policy.extension_id, capability)
+                    .await
+            }
+            decision => (decision, check.reason),
+        };
+        if decision != PolicyDecision::Allow {
+            return Some(HostcallOutcome::Error {
+                code: "denied".to_string(),
+                message: format!(
+                    "Native tool '{name}' requires capability '{capability}', denied by policy ({reason})"
+                ),
+            });
+        }
+    }
+    None
+}
+
 /// One replaceable progress snapshot bounds memory while JavaScript is busy.
 #[derive(Default)]
 struct NativeFactoryProgress {
@@ -22862,6 +23069,7 @@ pub(crate) async fn dispatch_hostcall_tool<C: crate::scheduler::Clock + 'static>
     call_id: &str,
     name: &str,
     params: &Value,
+    policy: NativeToolPolicy<'_>,
 ) -> HostcallOutcome {
     let builtin = params.get("builtin") == Some(&Value::Bool(true));
     if params
@@ -22918,6 +23126,50 @@ pub(crate) async fn dispatch_hostcall_tool<C: crate::scheduler::Clock + 'static>
             message: "Tool factory progress requires a JavaScript runtime".to_string(),
         };
     }
+    let input = params.get("input").cloned().unwrap_or(Value::Null);
+    let admission_cwd = if builtin { cwd } else { None };
+    let admission_options = if builtin { options } else { &empty_options };
+    // The native tool owns rebasing and option validation. Capture effects
+    // only after those transformations, then retain this exact handle and
+    // ceiling across capability prompts. Custom tools keep their own contract.
+    let admitted_effects = match tool.native_read_admission(&input, admission_cwd, admission_options) {
+        Some(Ok(effects)) => {
+            if let Some(denied) = native_read_capability_denial(policy, name, effects).await {
+                return denied;
+            }
+            let current = match tool.native_read_admission(&input, admission_cwd, admission_options) {
+                Some(Ok(current)) => current,
+                Some(Err(error)) => {
+                    return HostcallOutcome::Error {
+                        code: "io".to_string(),
+                        message: error.to_string(),
+                    };
+                }
+                None => {
+                    return HostcallOutcome::Error {
+                        code: "denied".to_string(),
+                        message: "READ_EFFECTS_CHANGED: native read admission changed during approval"
+                            .to_string(),
+                    };
+                }
+            };
+            if current.union(effects) != effects {
+                return HostcallOutcome::Error {
+                    code: "denied".to_string(),
+                    message: "READ_EFFECTS_CHANGED: native read requires effects that were not approved; retry the call"
+                        .to_string(),
+                };
+            }
+            Some(effects)
+        }
+        Some(Err(error)) => {
+            return HostcallOutcome::Error {
+                code: "io".to_string(),
+                message: error.to_string(),
+            };
+        }
+        None => None,
+    };
     let progress = stream.then(|| Arc::new(NativeFactoryProgress::default()));
     let on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>> =
         progress.as_ref().map(|progress| {
@@ -22930,11 +23182,15 @@ pub(crate) async fn dispatch_hostcall_tool<C: crate::scheduler::Clock + 'static>
                 progress.waker.wake();
             }) as Box<dyn Fn(ToolUpdate) + Send + Sync>
         });
-    let input = params.get("input").cloned().unwrap_or(Value::Null);
-    let mut execution = if builtin {
-        tool.execute_from_factory(call_id, input, cwd, options, on_update)
-    } else {
-        tool.execute(call_id, input, on_update)
+    let mut execution = match (builtin, admitted_effects) {
+        (true, Some(effects)) => tool.execute_from_factory_with_admitted_effects(
+            call_id, input, cwd, options, on_update, effects,
+        ),
+        (false, Some(effects)) => {
+            tool.execute_with_admitted_effects(call_id, input, on_update, None, effects)
+        }
+        (true, None) => tool.execute_from_factory(call_id, input, cwd, options, on_update),
+        (false, None) => tool.execute(call_id, input, on_update),
     };
     let mut sequence = 0_u64;
     let output = if let Some(progress) = progress {
@@ -23900,6 +24156,7 @@ export default async function(pi) {{
                 &[spec],
                 None,
                 js_runtime_request_deadline(5_000),
+                Rc::new(RefCell::new(ModuleResolutionSnapshot::default())),
             )
             .await
             .expect("activate extension without starving native I/O");
@@ -23957,7 +24214,11 @@ export default async function(pi) {{
             runtime_owner_lifetime: None,
             manager_ref: Weak::new(),
             compat_scan_mode: false,
-            exit_signal: Arc::new(Mutex::new(None)),
+            exit_signal: {
+                let (sender, receiver) = oneshot::channel();
+                drop(sender);
+                JsRuntimeExitSignal::new(receiver)
+            },
         };
         (
             JsProviderStreamStartGuard {
@@ -25821,7 +26082,24 @@ impl Default for ExtensionManager {
 pub struct ExtensionRegion {
     manager: ExtensionManager,
     cleanup_budget: Duration,
-    shutdown_done: std::sync::atomic::AtomicBool,
+    shutdown_started: AtomicBool,
+    shutdown_clean: AtomicBool,
+    runtime_shutdown_confirmed: AtomicBool,
+}
+
+/// A cancelled shutdown must still signal the actor. This guard deliberately
+/// does not certify cleanup: only the awaited exit receipt can do that.
+struct ExtensionRegionShutdownGuard {
+    runtime: Option<ExtensionRuntimeHandle>,
+    completed: bool,
+}
+
+impl Drop for ExtensionRegionShutdownGuard {
+    fn drop(&mut self) {
+        if !self.completed && let Some(runtime) = &self.runtime {
+            runtime.request_shutdown();
+        }
+    }
 }
 
 impl ExtensionRegion {
@@ -25830,7 +26108,9 @@ impl ExtensionRegion {
         Self {
             manager,
             cleanup_budget: ExtensionManager::DEFAULT_CLEANUP_BUDGET,
-            shutdown_done: std::sync::atomic::AtomicBool::new(false),
+            shutdown_started: AtomicBool::new(false),
+            shutdown_clean: AtomicBool::new(false),
+            runtime_shutdown_confirmed: AtomicBool::new(false),
         }
     }
 
@@ -25839,7 +26119,9 @@ impl ExtensionRegion {
         Self {
             manager,
             cleanup_budget: budget,
-            shutdown_done: std::sync::atomic::AtomicBool::new(false),
+            shutdown_started: AtomicBool::new(false),
+            shutdown_clean: AtomicBool::new(false),
+            runtime_shutdown_confirmed: AtomicBool::new(false),
         }
     }
 
@@ -25851,36 +26133,87 @@ impl ExtensionRegion {
     /// Consume the region and return the inner manager (caller takes
     /// responsibility for shutdown).
     pub fn into_inner(mut self) -> ExtensionManager {
-        self.shutdown_done
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.shutdown_started.store(true, StdOrdering::Release);
         std::mem::take(&mut self.manager)
+    }
+
+    /// Whether the captured runtime exited with no replacement remaining at
+    /// completion. A hook may have failed before that receipt, so this is
+    /// weaker than a clean shutdown but lets the owning session persist
+    /// accepted hook mutations. The owner must not install another runtime
+    /// after terminal shutdown.
+    pub(crate) fn runtime_shutdown_confirmed(&self) -> bool {
+        self.runtime_shutdown_confirmed.load(StdOrdering::Acquire)
     }
 
     /// Explicitly shut down extensions with the configured budget.
     ///
-    /// Returns `true` if the runtime exited cleanly within the budget.
-    /// Subsequent calls are no-ops and return `true`.
+    /// The budget covers shutdown hooks (including their Session-context
+    /// preparation) and runtime exit together. Returns `true` only when both
+    /// complete successfully. Repeated calls retain that outcome; a concurrent
+    /// or abandoned call cannot report an unconfirmed shutdown as successful.
     pub async fn shutdown(&self) -> bool {
-        if self
-            .shutdown_done
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            return true; // already done
+        if self.shutdown_started.swap(true, StdOrdering::AcqRel) {
+            return self.shutdown_clean.load(StdOrdering::Acquire);
         }
-        if let Err(err) = self
+        let started = Instant::now();
+        let mut cleanup = ExtensionRegionShutdownGuard {
+            runtime: self.manager.runtime(),
+            completed: false,
+        };
+        let hooks_clean = match timeout(
+            wall_now(),
+            self.cleanup_budget,
+            self.manager.dispatch_event_with_response(
+                ExtensionEventName::SessionShutdown,
+                None,
+                ExtensionEventName::SessionShutdown.default_timeout_ms(),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(response)) => {
+                let errors = response
+                    .as_ref()
+                    .and_then(|value| value.get("__pi_hook_errors"))
+                    .and_then(Value::as_array);
+                if let Some(errors) = errors.filter(|errors| !errors.is_empty()) {
+                    tracing::warn!(?errors, "session_shutdown extension hooks failed");
+                    false
+                } else {
+                    true
+                }
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "session_shutdown extension hook failed");
+                false
+            }
+            Err(_) => {
+                tracing::warn!("session_shutdown extension hook exceeded cleanup budget");
+                false
+            }
+        };
+        // Always signal shutdown, even after an exhausted hook budget. A zero
+        // remainder still stops admission but cannot invent an exit receipt.
+        let runtime_clean = self
             .manager
-            .dispatch_event(ExtensionEventName::SessionShutdown, None)
-            .await
-        {
-            tracing::warn!("session_shutdown extension hook failed (fail-open): {err}");
-        }
-        self.manager.shutdown(self.cleanup_budget).await
+            .shutdown_runtime(
+                cleanup.runtime.clone(),
+                self.cleanup_budget.saturating_sub(started.elapsed()),
+            )
+            .await;
+        cleanup.completed = true;
+        self.runtime_shutdown_confirmed
+            .store(runtime_clean, StdOrdering::Release);
+        let clean = hooks_clean && runtime_clean;
+        self.shutdown_clean.store(clean, StdOrdering::Release);
+        clean
     }
 }
 
 impl Drop for ExtensionRegion {
     fn drop(&mut self) {
-        if self.shutdown_done.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.shutdown_started.load(StdOrdering::Acquire) {
             return;
         }
         // Releasing the final application manager/handle lifetime signals the
@@ -25899,10 +26232,12 @@ impl std::fmt::Debug for ExtensionRegion {
             .field("manager", &self.manager)
             .field("cleanup_budget", &self.cleanup_budget)
             .field(
-                "shutdown_done",
-                &self
-                    .shutdown_done
-                    .load(std::sync::atomic::Ordering::Relaxed),
+                "shutdown_started",
+                &self.shutdown_started.load(StdOrdering::Relaxed),
+            )
+            .field(
+                "shutdown_clean",
+                &self.shutdown_clean.load(StdOrdering::Relaxed),
             )
             .finish()
     }

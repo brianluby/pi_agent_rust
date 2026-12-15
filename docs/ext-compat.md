@@ -45,7 +45,7 @@ for the API subset that extensions actually use.
 | `node:path` | `join`, `resolve`, `dirname`, `basename`, `extname`, `sep`, `posix`, `win32` | Full | Native Windows or POSIX behavior; both explicit namespaces available on every host |
 | `node:fs` | `readFileSync`, `writeFileSync`, `statSync`, `mkdirSync`, `readdirSync`, `unlinkSync`, `rmSync`, `copyFileSync`, `renameSync`, `appendFileSync`, `accessSync`, `existsSync`, `realpathSync`, `readlinkSync`, `createReadStream`, `createWriteStream`, `chmodSync`, `chownSync` | 39 tests | Rooted to extension dir by default; permission changes are path-checking no-ops |
 | `node:fs/promises` | `readFile`, `writeFile`, `stat`, `mkdir`, `readdir`, `unlink`, `rm`, `access`, `copyFile`, `rename`, `chmod`, `chown`, `utimes` | Included above | Async versions of fs shim; permission changes are path-checking no-ops |
-| `node:crypto` | `createHash`, `createHmac`, `randomUUID`, `randomBytes`, `randomInt`, `timingSafeEqual`, `getHashes`, Ed25519 `sign`/`verify` | 56 tests | SHA-256/SHA-384/SHA-512, SHA-1, MD5, HMAC, KDFs; ciphers and RSA/ECDSA fail closed |
+| `node:crypto` | `createHash`, `createHmac`, `randomUUID`, `randomBytes`, `randomInt`, `timingSafeEqual`, `getHashes`, PBKDF2/scrypt, AES-GCM, Ed25519 `sign`/`verify` and explicitly encoded `generateKeyPairSync` | Crypto shim and production-loader regressions | Partial Node API coverage; `getCryptoCapabilities()` currently describes `generateKeyPairSync`, `publicEncrypt`, and `privateDecrypt`, including provider availability and admitted encodings. RSA encryption/decryption and ECDSA are unavailable. Export presence alone does not establish support. |
 | `node:buffer` | `Buffer.from`, `Buffer.alloc`, `Buffer.concat`, `Buffer.isBuffer`, `Buffer.byteLength`, `.toString()`, `.slice()`, `.subarray()`, `.compare()`, `.equals()`, `.indexOf()`, `.copy()` | 41 tests | Full Buffer protocol |
 | `node:child_process` | `spawnSync`, `execSync`, `execFileSync`, `spawn`, `exec`, `execFile` | Shim and persistent-session regressions | Capability-gated (`exec`); bounded piped sessions support interactive protocols |
 | `node:http` | `request`, `get`, `createServer`, `STATUS_CODES`, `METHODS`, `Agent` | HTTP shim and virtual server regressions | Outbound requests use the HTTP capability; explicit loopback servers are private in-memory routes, never OS listeners |
@@ -60,7 +60,7 @@ for the API subset that extensions actually use.
 | `node:querystring` | `parse`, `stringify`, `encode`, `decode` | Included | Query string utilities |
 | `node:assert`, `node:assert/strict` | `ok`, `strictEqual`, `deepStrictEqual`, `throws`, `rejects`, `fail` | Included | Test assertion helpers |
 | `node:string_decoder` | `StringDecoder` | Included | UTF-8 string decoding |
-| `node:module` | `createRequire` | Included | Module system compat |
+| `node:module` | `createRequire`, `require.resolve` | Partial | Real builtin providers and confined installed-package resolution; synchronous loading of arbitrary package code has an explicit unsupported result |
 
 ### Partially Supported
 
@@ -491,7 +491,24 @@ constitute a sandbox for external executables.
 
 ---
 
-## 4. Virtual npm Module Stubs
+## 4. Installed npm Packages and Compatibility Scans
+
+Bare package imports resolve installed code from `node_modules` directories
+between the importing file and its owning extension's package or source root.
+Scoped packages and exact subpaths are supported. Package `exports` takes
+precedence over `main`; nested `node`, `import`, `require`, and `default`
+conditions retain declaration order. Explicitly excluded exports stay excluded.
+When no exports map exists, the loader uses the package's main or index entry.
+The existing compiler handles supported JavaScript, TypeScript, CommonJS, and
+JSON entries. Native addons, export patterns, export arrays, global package
+search, and paths outside the owned roots produce actionable refusals.
+
+Node builtins and qualified Pi providers keep their existing implementations.
+Installed package code takes precedence over scan-only npm placeholders.
+Production refuses missing required dependencies in every repair mode.
+`PI_EXT_COMPAT_SCAN=1` explicitly enables eligible proxy-assisted exploration;
+official-source restrictions and blocked-module rules still apply. A present
+but unusable package is never replaced to bypass its exports or path rules.
 
 The CommonJS transform hoists only free `require()` calls. A locally bound
 `createRequire()` or function parameter keeps its normal scope and lazy
@@ -503,8 +520,11 @@ their actual values when consumed by another transformed module.
 `code: "MODULE_NOT_FOUND"` for unsupported `node:*` modules and missing
 denylisted system modules such as `dns`, `dgram`, and their subpaths. They use
 the same sensitive-package denylist as the ESM resolver. Supported builtin
-aliases still select their real PiJS implementations; the existing optional
-utility-package stubs remain available. In particular, probing `node:sqlite`
+aliases still select their real PiJS implementations. `require.resolve()`
+checks installed entries with require conditions. Synchronous `createRequire()`
+loading of arbitrary package code is unsupported: use an ESM import or bundle
+the dependency. Optional probes can catch that refusal without receiving fake
+package behavior. In particular, probing `node:sqlite`
 now fails explicitly so an extension can choose the supported `bun:sqlite`
 driver instead of receiving a callable no-op database.
 
@@ -515,9 +535,22 @@ policy; encoded separators and malformed encodings are rejected. Module
 metadata and CommonJS filenames use the same conversion, including dynamic
 imports built from `pathToFileURL()`.
 
-Extensions that import popular npm packages get virtual stubs that expose the
-package's public API shape. These stubs allow extensions to load and register
-without runtime errors, even when the real package is not installed.
+Each runtime retains a bounded, non-draining module-resolution snapshot with
+the owner, importer, specifier, resolved path or substitution recipe, and a
+stable diagnostic code. Failed candidate loads retain their observations; a
+successful fresh load clears the failed candidate history. Clipping or capture
+loss marks the snapshot incomplete. `PreflightReport::with_module_resolution`
+retains this evidence and rejects substituted or incomplete observations as
+proof of functional support. A caught optional lookup failure remains visible
+without automatically treating the extension as broken.
+
+Conformance reports carry this evidence and count `resolved`, `substituted`,
+`failed`, and `unexecuted` dependency outcomes separately. A substituted or
+incomplete observation cannot count as a passing registration check. A resolved
+registration check still does not prove later tool or hook behavior; execute
+the required action with the real dependency. The package-resolution regression
+in `tests/extension_auto_repair_integration.rs` observes an actual effect file
+from that later action. Historical corpus numbers above have not been rerun.
 
 ### Pi Framework Modules
 

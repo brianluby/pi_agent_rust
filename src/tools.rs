@@ -466,6 +466,19 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// Native Read/Grep input-dependent transport/backend admission. Factory
+    /// callers classify the rebased input before granting additional effects.
+    /// Other tools retain their existing host-call capability contracts.
+    #[doc(hidden)]
+    fn native_read_admission(
+        &self,
+        _input: &serde_json::Value,
+        _cwd: Option<&str>,
+        _options: &serde_json::Value,
+    ) -> Option<Result<ToolEffects>> {
+        None
+    }
+
     /// Delegate an imported factory to the admitted native implementation.
     /// Relative paths are rebased, but the tool's configured cwd and live
     /// workspace remain authoritative for access checks and root revocation.
@@ -488,6 +501,23 @@ pub trait Tool: Send + Sync {
         let input =
             rebase_builtin_factory_input(self.name(), input, cwd, configured_cwd, workspace)?;
         self.execute(tool_call_id, input, on_update).await
+    }
+
+    /// Execute a native factory under the effects granted by its host policy.
+    /// The default preserves existing factory implementations.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_from_factory_with_admitted_effects(
+        &self,
+        tool_call_id: &str,
+        input: serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        _admitted_effects: ToolEffects,
+    ) -> Result<ToolOutput> {
+        self.execute_from_factory(tool_call_id, input, cwd, options, on_update)
+            .await
     }
 
     /// Execute with this invocation's live auxiliary-provider privacy policy.
@@ -542,6 +572,25 @@ pub trait Tool: Send + Sync {
         } else {
             self.execute_with_auxiliary_privacy(tool_call_id, input, on_update, context.protect)
                 .await
+        }
+    }
+
+    /// Execute under one immutable effect ceiling captured before policy
+    /// awaits. Native input-dependent backends enforce it at dispatch; legacy
+    /// tools retain their existing invocation and direct-call behavior.
+    async fn execute_with_admitted_effects(
+        &self,
+        tool_call_id: &str,
+        input: serde_json::Value,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        context: Option<ToolInvocationContext<'_>>,
+        _admitted_effects: ToolEffects,
+    ) -> Result<ToolOutput> {
+        if let Some(context) = context {
+            self.execute_with_invocation(tool_call_id, input, on_update, context)
+                .await
+        } else {
+            self.execute(tool_call_id, input, on_update).await
         }
     }
 
@@ -7519,11 +7568,39 @@ struct ReadInput {
     rendered: bool,
 }
 
+/// Resource transports have the same effects whether their result is read
+/// directly or searched by grep. Decide from the route before resolving it:
+/// admission must not contact a remote host or launch its backend first.
+fn resource_read_effects(path: &str) -> Option<ToolEffects> {
+    if is_interim_response_path(path) {
+        // This route is write-only and fails before any resolver runs.
+        return Some(ToolEffects::read());
+    }
+    if !crate::url_router::has_scheme(path) {
+        return None;
+    }
+    let scheme = path.split_once("://").map_or("", |(scheme, _)| scheme);
+    let transport = match scheme {
+        "http" | "https" => ToolEffects::network(),
+        "pr" | "issue" | "ssh" => ToolEffects::process().union(ToolEffects::network()),
+        "conflict" => ToolEffects::process(),
+        "agent" if crate::agent_hub::ipc::inherited_channel_present() => {
+            ToolEffects::network()
+        }
+        "agent" | "skill" | "prompt" | "local" => ToolEffects::read(),
+        _ => ToolEffects::process().union(ToolEffects::network()),
+    };
+    Some(ToolEffects::read().union(transport))
+}
+
 #[derive(Clone)]
 pub struct ReadTool {
     cwd: PathBuf,
     text_file_client: TextFileClientScope,
     job_session_scope: Option<crate::jobs::JobSessionScope>,
+    /// A policy-mediated call pins its ceiling on a private invocation clone.
+    /// Direct Tool callers retain their existing authority when this is None.
+    admitted_effects: Option<ToolEffects>,
     /// Whether to auto-resize images to fit token limits.
     auto_resize: bool,
     block_images: bool,
@@ -7542,6 +7619,7 @@ impl ReadTool {
             cwd: cwd.to_path_buf(),
             text_file_client: TextFileClientScope::default(),
             job_session_scope: None,
+            admitted_effects: None,
             workspace: WorkspaceHandle::default(),
             auto_resize: true,
             block_images: false,
@@ -7564,6 +7642,7 @@ impl ReadTool {
             cwd: cwd.to_path_buf(),
             text_file_client: TextFileClientScope::default(),
             job_session_scope: None,
+            admitted_effects: None,
             workspace: WorkspaceHandle::default(),
             auto_resize,
             block_images,
@@ -7587,6 +7666,7 @@ impl ReadTool {
             cwd: cwd.to_path_buf(),
             text_file_client: TextFileClientScope::default(),
             job_session_scope: None,
+            admitted_effects: None,
             workspace: WorkspaceHandle::default(),
             auto_resize: true,
             block_images: false,
@@ -7597,7 +7677,7 @@ impl ReadTool {
     }
 
     #[cfg(test)]
-    fn with_after_open_hook(
+    pub(crate) fn with_after_open_hook(
         cwd: &Path,
         after_open_hook: impl Fn() + Send + Sync + 'static,
     ) -> Self {
@@ -7605,6 +7685,7 @@ impl ReadTool {
             cwd: cwd.to_path_buf(),
             text_file_client: TextFileClientScope::default(),
             job_session_scope: None,
+            admitted_effects: None,
             workspace: WorkspaceHandle::default(),
             auto_resize: true,
             block_images: false,
@@ -7635,14 +7716,118 @@ where
 }
 
 impl ReadTool {
+    fn with_admitted_effects(&self, admitted: ToolEffects) -> Self {
+        let mut tool = self.clone();
+        tool.admitted_effects = Some(self.admitted_effects.map_or(admitted, |previous| {
+            ToolEffects {
+                bits: previous.bits & admitted.bits,
+            }
+        }));
+        tool
+    }
+
+    fn require_admitted_effects(&self, required: ToolEffects) -> Result<()> {
+        if self
+            .admitted_effects
+            .is_some_and(|admitted| admitted.union(required) != admitted)
+        {
+            return Err(Error::tool(
+                "read",
+                "[READ_EFFECTS_CHANGED] Read backend requires effects outside this admitted invocation; retry the read for fresh admission",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve routing without contacting a resource or invoking a helper.
+    /// Only a scoped regular-file prefix is inspected for SQLite detection.
+    /// Execution still checks the captured ceiling: the file may change after
+    /// this probe, during approval, or after the execution descriptor opens.
+    fn invocation_effects(&self, input: &ReadInput) -> Result<ToolEffects> {
+        let read = ToolEffects::read();
+        let process = read.union(ToolEffects::process());
+        if is_interim_response_path(&input.path) {
+            return Ok(read);
+        }
+        if !input.raw
+            && let Some(query) = structured_json::parse_path(&input.path)?
+        {
+            return Ok(resource_read_effects(&query.source_path)
+                .unwrap_or(read)
+                .union(ToolEffects::process()));
+        }
+        if let Some(effects) = resource_read_effects(&input.path) {
+            return Ok(effects);
+        }
+        if input.raw {
+            return Ok(read);
+        }
+        let sqlite = structured_sqlite::parse_path(&input.path)?;
+        let source = sqlite
+            .as_ref()
+            .map_or(input.path.as_str(), |request| request.source_path.as_str());
+        if crate::archive_read::parse_path(source)?.is_some() {
+            return Ok(read);
+        }
+        if sqlite
+            .as_ref()
+            .is_some_and(structured_sqlite::QueryRequest::has_selectors)
+        {
+            return Ok(process);
+        }
+        if sqlite.is_none() {
+            let literal_exists = if input.path.contains(':') {
+                let literal = resolve_read_path(&input.path, &self.cwd);
+                enforce_read_scope(&literal, &self.cwd, &self.workspace)
+                    .is_ok_and(|path| path.is_file())
+            } else {
+                false
+            };
+            if crate::media_tools::video::parse_target(&input.path, literal_exists)?.is_some() {
+                return Ok(process);
+            }
+        }
+        let path = resolve_read_path(source, &self.cwd);
+        let Ok(path) = enforce_read_scope(&path, &self.cwd, &self.workspace) else {
+            return Ok(read);
+        };
+        let mut roots = self.workspace.snapshot_or(&self.cwd).all();
+        roots.push(Config::global_dir());
+        let Ok(file) = open_regular_file_within_roots_with(&path, &roots, || {}) else {
+            // Missing on-disk files may still be readable from an editor.
+            // Failed probes grant no process authority to a later backend.
+            return Ok(read);
+        };
+        let mut prefix = [0_u8; 16];
+        let mut length = 0;
+        while length < prefix.len() {
+            match positioned_file_read(&file, &mut prefix[length..], length as u64) {
+                Ok(0) => break,
+                Ok(count) => length += count,
+                Err(_) => return Ok(read),
+            }
+        }
+        Ok(if structured_sqlite::is_sqlite(&prefix[..length]) {
+            process
+        } else {
+            read
+        })
+    }
+
     async fn resolve_scheme_document(&self, path: &str) -> Result<crate::url_router::ResolvedDoc> {
         if !path.starts_with("agent://") {
+            self.require_admitted_effects(
+                resource_read_effects(path).unwrap_or_else(|| self.effects()),
+            )?;
             return crate::url_router::resolve(path, &self.cwd);
         }
         let owner = AgentCx::for_current_or_request();
         let hub = resolve_bound_tool_hub("read", self.job_session_scope.as_ref(), &owner).await?;
         let _hub = crate::agent_hub::enter_registry(hub);
         let _owner = owner.cx().clone().set_current_restricted();
+        self.require_admitted_effects(
+            resource_read_effects(path).unwrap_or_else(|| self.effects()),
+        )?;
         crate::url_router::resolve(path, &self.cwd)
     }
 
@@ -8025,6 +8210,64 @@ fn window_read_output(
 #[async_trait]
 #[allow(clippy::unnecessary_literal_bound)]
 impl Tool for ReadTool {
+    fn native_read_admission(
+        &self,
+        input: &serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+    ) -> Option<Result<ToolEffects>> {
+        Some((|| {
+            validate_builtin_factory_options("read", options, &["autoResizeImages"])?;
+            if options
+                .get("autoResizeImages")
+                .is_some_and(|value| !value.is_boolean())
+            {
+                return Err(Error::validation(
+                    "read factory autoResizeImages must be a boolean",
+                ));
+            }
+            let input = rebase_builtin_factory_input(
+                "read",
+                input.clone(),
+                cwd,
+                &self.cwd,
+                &self.workspace,
+            )?;
+            Ok(self.effects_for_input(&input))
+        })())
+    }
+
+    async fn execute_with_admitted_effects(
+        &self,
+        tool_call_id: &str,
+        input: serde_json::Value,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        context: Option<ToolInvocationContext<'_>>,
+        admitted_effects: ToolEffects,
+    ) -> Result<ToolOutput> {
+        let tool = self.with_admitted_effects(admitted_effects);
+        if let Some(context) = context {
+            tool.execute_with_invocation(tool_call_id, input, on_update, context)
+                .await
+        } else {
+            tool.execute(tool_call_id, input, on_update).await
+        }
+    }
+
+    async fn execute_from_factory_with_admitted_effects(
+        &self,
+        tool_call_id: &str,
+        input: serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+        on_update: Option<Box<dyn Fn(ToolUpdate) + Send + Sync>>,
+        admitted_effects: ToolEffects,
+    ) -> Result<ToolOutput> {
+        self.with_admitted_effects(admitted_effects)
+            .execute_from_factory(tool_call_id, input, cwd, options, on_update)
+            .await
+    }
+
     async fn execute_from_factory(
         &self,
         tool_call_id: &str,
@@ -8097,6 +8340,16 @@ impl Tool for ReadTool {
 
     fn effects(&self) -> ToolEffects {
         ToolEffects::read()
+            .union(ToolEffects::network())
+            .union(ToolEffects::process())
+    }
+
+    fn effects_for_input(&self, input: &serde_json::Value) -> ToolEffects {
+        let Ok(input) = serde_json::from_value::<ReadInput>(input.clone()) else {
+            return self.effects();
+        };
+        self.invocation_effects(&input)
+            .unwrap_or_else(|_| self.effects())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -8121,6 +8374,10 @@ impl Tool for ReadTool {
             ));
         }
 
+        if let Some(effects) = resource_read_effects(&input.path) {
+            self.require_admitted_effects(effects)?;
+        }
+
         // A reply's ignored suffix must not turn it into a structured-file
         // query before the URL router can explain that it is write-only.
         if is_interim_response_path(&input.path) {
@@ -8130,6 +8387,7 @@ impl Tool for ReadTool {
         if !input.raw
             && let Some(request) = structured_json::parse_path(&input.path)?
         {
+            self.require_admitted_effects(ToolEffects::process())?;
             return self.execute_json_query(&input, request).await;
         }
 
@@ -8237,6 +8495,7 @@ impl Tool for ReadTool {
             }
             let request = sqlite_request
                 .unwrap_or_else(|| structured_sqlite::QueryRequest::plain(input.path.clone()));
+            self.require_admitted_effects(ToolEffects::process())?;
             let mut outcome =
                 structured_sqlite::execute(request, std_file, path.clone(), sqlite_roots).await?;
             outcome.metadata["path"] = serde_json::json!(path.to_string_lossy());
@@ -8265,6 +8524,7 @@ impl Tool for ReadTool {
                     "[VIDEO_READ_OPTIONS] Video frames do not support hashline, offset, or limit; use a frame or timestamp suffix on the path",
                 ));
             }
+            self.require_admitted_effects(ToolEffects::process())?;
             return crate::media_tools::video::render_open_file(
                 std_file,
                 PathBuf::from(video.path),
@@ -15759,6 +16019,25 @@ fn rg_exit_failure(status: std::process::ExitStatus, stderr: &str) -> Option<Str
 #[async_trait]
 #[allow(clippy::unnecessary_literal_bound)]
 impl Tool for GrepTool {
+    fn native_read_admission(
+        &self,
+        input: &serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+    ) -> Option<Result<ToolEffects>> {
+        Some((|| {
+            validate_builtin_factory_options("grep", options, &[])?;
+            let input = rebase_builtin_factory_input(
+                "grep",
+                input.clone(),
+                cwd,
+                &self.cwd,
+                &self.workspace,
+            )?;
+            Ok(self.effects_for_input(&input))
+        })())
+    }
+
     fn bind_job_session_scope(&mut self, scope: crate::jobs::JobSessionScope) {
         self.job_session_scope = Some(scope);
     }
@@ -15842,18 +16121,7 @@ impl Tool for GrepTool {
         paths
             .into_iter()
             .fold(ToolEffects::read(), |effects, path| {
-                let scheme = path.split_once("://").map_or("", |(scheme, _)| scheme);
-                let resource_effects = match scheme {
-                    "http" | "https" => ToolEffects::network(),
-                    "pr" | "issue" | "ssh" => ToolEffects::process().union(ToolEffects::network()),
-                    "conflict" => ToolEffects::process(),
-                    "agent" if crate::agent_hub::ipc::inherited_channel_present() => {
-                        ToolEffects::network()
-                    }
-                    "agent" | "skill" | "prompt" | "local" => ToolEffects::read(),
-                    _ => self.effects(),
-                };
-                effects.union(resource_effects)
+                effects.union(resource_read_effects(path).unwrap_or_else(|| self.effects()))
             })
     }
 
@@ -16643,6 +16911,25 @@ impl FindTool {
 #[async_trait]
 #[allow(clippy::unnecessary_literal_bound)]
 impl Tool for FindTool {
+    fn native_read_admission(
+        &self,
+        input: &serde_json::Value,
+        cwd: Option<&str>,
+        options: &serde_json::Value,
+    ) -> Option<Result<ToolEffects>> {
+        Some((|| {
+            validate_builtin_factory_options("find", options, &[])?;
+            let input = rebase_builtin_factory_input(
+                "find",
+                input.clone(),
+                cwd,
+                &self.cwd,
+                &self.workspace,
+            )?;
+            Ok(self.effects_for_input(&input))
+        })())
+    }
+
     fn builtin_factory_context(&self) -> Option<(&Path, &WorkspaceHandle)> {
         Some((&self.cwd, &self.workspace))
     }
@@ -16679,7 +16966,11 @@ impl Tool for FindTool {
     }
 
     fn effects(&self) -> ToolEffects {
-        ToolEffects::read()
+        if self.backend == SearchBackend::External {
+            ToolEffects::read().union(ToolEffects::process())
+        } else {
+            ToolEffects::read()
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -19148,6 +19439,464 @@ pub fn kill_process_group_tree(pid: Option<u32>) {
 
 pub(crate) fn terminate_process_group_tree(pid: Option<u32>) {
     kill_process_tree_with(pid, sysinfo::Signal::Term, true);
+}
+
+/// Retain the processes observed before graceful termination. A root can exit
+/// on TERM while a descendant in another session ignores it and is reparented;
+/// that descendant can no longer be found by walking the root's numeric PID.
+/// Dropping this guard kills the retained identities and their current children.
+#[derive(Default)]
+pub(crate) struct ProcessTreeCleanup {
+    #[cfg(not(windows))]
+    processes: Vec<ObservedProcess>,
+}
+
+impl ProcessTreeCleanup {
+    pub(crate) fn capture(pid: Option<u32>) -> Self {
+        #[cfg(windows)]
+        {
+            // The retained Windows Job already contains descendants across
+            // reparenting and does not permit children to break away.
+            let _ = pid;
+            Self::default()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(pid) = pid else {
+                return Self::default();
+            };
+            let snapshot = linux_process_snapshot();
+            let pid = sysinfo::Pid::from_u32(pid);
+            let mut cleanup = Self::default();
+            if let Some(root) = snapshot.get(&pid) {
+                cleanup.capture_linux_subtrees(&snapshot, &[(pid, root.start_ticks)]);
+            }
+            cleanup
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let Some(pid) = pid else {
+                return Self::default();
+            };
+            let Ok(mut system) = sysinfo::System::new() else {
+                return Self::default();
+            };
+            system.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::All,
+                true,
+                sysinfo::ProcessRefreshKind::nothing(),
+            );
+            let children = process_children_map(&system);
+            let mut pids = Vec::new();
+            collect_process_tree(
+                sysinfo::Pid::from_u32(pid),
+                &children,
+                &mut pids,
+                &mut std::collections::HashSet::new(),
+            );
+            Self {
+                processes: pids
+                    .into_iter()
+                    .filter_map(|pid| system.process(pid).and_then(ObservedProcess::capture))
+                    .collect(),
+            }
+        }
+    }
+
+    fn kill(&mut self) {
+        #[cfg(windows)]
+        let _ = self;
+        #[cfg(target_os = "linux")]
+        {
+            if self.processes.is_empty() {
+                return;
+            }
+            let roots: Vec<_> = self
+                .processes
+                .iter()
+                .map(|process| (process.pid, process.start_ticks))
+                .collect();
+            // Retained survivors can fork during the grace period. A reused
+            // PID must never become a discovery root for unrelated children.
+            self.capture_linux_subtrees(&linux_process_snapshot(), &roots);
+            for process in self.processes.drain(..).rev() {
+                process.kill(None);
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            if self.processes.is_empty() {
+                return;
+            }
+            let mut system = sysinfo::System::new().ok();
+            if let Some(system) = system.as_mut() {
+                system.refresh_processes_specifics(
+                    sysinfo::ProcessesToUpdate::All,
+                    true,
+                    sysinfo::ProcessRefreshKind::nothing(),
+                );
+                let children = process_children_map(system);
+                let mut pids = Vec::new();
+                let mut visited = std::collections::HashSet::new();
+                for process in &self.processes {
+                    if process.matches_current(system) {
+                        // An owned survivor may have forked during the TERM
+                        // grace period. Discover its children before KILL.
+                        collect_process_tree(process.pid, &children, &mut pids, &mut visited);
+                    }
+                }
+                let retained: std::collections::HashSet<_> = self
+                    .processes
+                    .iter()
+                    .map(|process| (process.pid, process.start_time))
+                    .collect();
+                self.processes.extend(
+                    pids.into_iter()
+                        .filter_map(|pid| system.process(pid).and_then(ObservedProcess::capture))
+                        .filter(|process| !retained.contains(&(process.pid, process.start_time))),
+                );
+            }
+            for process in self.processes.drain(..).rev() {
+                process.kill(system.as_ref());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn capture_linux_subtrees(
+        &mut self,
+        snapshot: &HashMap<sysinfo::Pid, LinuxProcessObservation>,
+        roots: &[(sysinfo::Pid, u64)],
+    ) {
+        let mut children: HashMap<sysinfo::Pid, Vec<sysinfo::Pid>> = HashMap::new();
+        for (pid, process) in snapshot {
+            children.entry(process.parent).or_default().push(*pid);
+        }
+        let mut retained: std::collections::HashSet<_> = self
+            .processes
+            .iter()
+            .map(|process| (process.pid, process.start_ticks))
+            .collect();
+        let mut visited = std::collections::HashSet::new();
+        for &(root, start_ticks) in roots {
+            if !snapshot
+                .get(&root)
+                .is_some_and(|process| process.start_ticks == start_ticks)
+            {
+                continue;
+            }
+            let mut pending = vec![(root, None)];
+            while let Some((pid, parent)) = pending.pop() {
+                if visited.contains(&pid) {
+                    continue;
+                }
+                if let Some((parent_pid, parent_ticks)) = parent
+                    && !linux_process_observation(parent_pid)
+                        .is_some_and(|process| process.start_ticks == parent_ticks)
+                {
+                    continue;
+                }
+                let Some(observation) = snapshot.get(&pid) else {
+                    continue;
+                };
+                let Some(process) = ObservedProcess::capture_linux(pid, *observation) else {
+                    // Do not descend through a process whose observed birth
+                    // or parent changed. Its recycled PID could otherwise
+                    // lend the old ancestry to an unrelated replacement.
+                    continue;
+                };
+                visited.insert(pid);
+                if retained.insert((pid, process.start_ticks)) {
+                    self.processes.push(process);
+                }
+                if let Some(children) = children.get(&pid) {
+                    pending.extend(
+                        children
+                            .iter()
+                            .map(|child| (*child, Some((pid, observation.start_ticks)))),
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ProcessTreeCleanup {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn process_children_map(system: &sysinfo::System) -> HashMap<sysinfo::Pid, Vec<sysinfo::Pid>> {
+    let mut children: HashMap<sysinfo::Pid, Vec<sysinfo::Pid>> = HashMap::new();
+    for (pid, process) in system.processes() {
+        if let Some(parent) = process.parent() {
+            children.entry(parent).or_default().push(*pid);
+        }
+    }
+    children
+}
+
+#[cfg(not(windows))]
+struct ObservedProcess {
+    pid: sysinfo::Pid,
+    #[cfg(not(target_os = "linux"))]
+    start_time: u64,
+    #[cfg(target_os = "linux")]
+    start_ticks: u64,
+    #[cfg(target_os = "linux")]
+    pidfd: Option<rustix::fd::OwnedFd>,
+}
+
+#[cfg(not(windows))]
+impl ObservedProcess {
+    #[cfg(not(target_os = "linux"))]
+    fn capture(process: &sysinfo::Process) -> Option<Self> {
+        let pid = process.pid();
+        let start_time = process.start_time();
+        (start_time != 0).then_some(Self { pid, start_time })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn capture_linux(pid: sysinfo::Pid, observation: LinuxProcessObservation) -> Option<Self> {
+        let matches = |current: LinuxProcessObservation| {
+            current.start_ticks == observation.start_ticks
+                && current.parent == observation.parent
+                && !matches!(current.state, b'Z' | b'X')
+        };
+        if !linux_process_observation(pid).is_some_and(matches) {
+            return None;
+        }
+        let raw_pid = rustix::process::Pid::from_raw(i32::try_from(pid.as_u32()).ok()?)?;
+        let pidfd = rustix::process::pidfd_open(raw_pid, rustix::process::PidfdFlags::empty()).ok();
+        // Validate against the birth observed together with ancestry, not a
+        // new birth read after discovery, on both sides of opening the pidfd.
+        if !linux_process_observation(pid).is_some_and(matches) {
+            return None;
+        }
+        Some(Self {
+            pid,
+            start_ticks: observation.start_ticks,
+            pidfd,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn matches_current(&self, system: &sysinfo::System) -> bool {
+        let Some(process) = system.process(self.pid) else {
+            return false;
+        };
+        if matches!(
+            process.status(),
+            sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+        ) {
+            return false;
+        }
+        process.start_time() == self.start_time
+    }
+
+    fn kill(&self, system: Option<&sysinfo::System>) {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = system;
+            if let Some(pidfd) = &self.pidfd {
+                // A pidfd continues to identify the original process even
+                // after its numeric PID has been reused. Never fall back from
+                // an exited pidfd to signalling that numeric PID.
+                let _ = rustix::process::pidfd_send_signal(pidfd, rustix::process::Signal::KILL);
+            } else if linux_process_start_ticks(self.pid) == Some(self.start_ticks)
+                && let Ok(raw_pid) = i32::try_from(self.pid.as_u32())
+                && let Some(pid) = rustix::process::Pid::from_raw(raw_pid)
+            {
+                // Older kernels may lack pidfds; require the observed birth
+                // identity immediately before the numeric-PID fallback.
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Some(system) = system
+            && self.matches_current(system)
+            && let Some(process) = system.process(self.pid)
+        {
+            let _ = process.kill();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct LinuxProcessObservation {
+    parent: sysinfo::Pid,
+    start_ticks: u64,
+    state: u8,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_snapshot() -> HashMap<sysinfo::Pid, LinuxProcessObservation> {
+    let mut snapshot = HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return snapshot;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+            .map(sysinfo::Pid::from_u32)
+        else {
+            continue;
+        };
+        if let Some(process) = linux_process_observation(pid) {
+            snapshot.insert(pid, process);
+        }
+    }
+    snapshot
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_observation(pid: sysinfo::Pid) -> Option<LinuxProcessObservation> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_linux_process_observation(&stat)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_process_observation(stat: &[u8]) -> Option<LinuxProcessObservation> {
+    // Read ancestry and birth from the same stat record. comm may contain
+    // whitespace, ')' and non-UTF-8 bytes; numeric fields follow its last ')'.
+    let fields_start = stat.iter().rposition(|byte| *byte == b')')? + 1;
+    let mut fields = stat[fields_start..]
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let state = *fields.next()?.first()?;
+    let parent = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    // After state (field 3) and ppid (field 4), starttime is field 22.
+    let start_ticks = std::str::from_utf8(fields.nth(17)?).ok()?.parse().ok()?;
+    Some(LinuxProcessObservation {
+        parent: sysinfo::Pid::from_u32(parent),
+        start_ticks,
+        state,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_start_ticks(pid: sysinfo::Pid) -> Option<u64> {
+    linux_process_observation(pid).map(|process| process.start_ticks)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod process_tree_cleanup_tests {
+    use super::*;
+
+    struct ChildGuard(std::process::Child);
+
+    impl ChildGuard {
+        fn spawn() -> Self {
+            Self(
+                Command::new("/bin/sleep")
+                    .arg("300")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn identity fixture"),
+            )
+        }
+
+        fn observe(&self) -> ObservedProcess {
+            let pid = sysinfo::Pid::from_u32(self.0.id());
+            let observation = linux_process_observation(pid).expect("live process observation");
+            ObservedProcess::capture_linux(pid, observation).expect("capture birth identity")
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn retained_cleanup_rejects_stale_ancestry_and_birth_identity() {
+        let _guard = crate::jobs::process_test_guard();
+        let mut child = ChildGuard::spawn();
+        let pid = sysinfo::Pid::from_u32(child.0.id());
+        let mut stale = linux_process_observation(pid).expect("live process observation");
+        stale.start_ticks = stale.start_ticks.checked_add(1).expect("birth ticks");
+        assert!(ObservedProcess::capture_linux(pid, stale).is_none());
+        let mut cleanup = ProcessTreeCleanup::default();
+        cleanup.capture_linux_subtrees(&HashMap::from([(pid, stale)]), &[(pid, stale.start_ticks)]);
+        assert!(
+            cleanup.processes.is_empty(),
+            "stale ancestry must not pin a replacement"
+        );
+        drop(cleanup);
+
+        // Exercise the old-kernel fallback even when this host has pidfds.
+        let mut observed = child.observe();
+        observed.pidfd = None;
+        observed.start_ticks = observed.start_ticks.checked_add(1).expect("birth ticks");
+        drop(ProcessTreeCleanup {
+            processes: vec![observed],
+        });
+        assert!(
+            child.0.try_wait().expect("poll unrelated identity").is_none(),
+            "a different birth must not authorize numeric-PID signalling"
+        );
+
+        let mut observed = child.observe();
+        observed.pidfd = None;
+        drop(ProcessTreeCleanup {
+            processes: vec![observed],
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while child.0.try_wait().expect("reap owned identity").is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the matching birth identity must still be terminated"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn retained_cleanup_does_not_signal_a_reused_numeric_pid() {
+        let _guard = crate::jobs::process_test_guard();
+        let mut original = ChildGuard::spawn();
+        let mut observed = original.observe();
+        original.0.kill().expect("terminate original process");
+        original.0.wait().expect("reap original process");
+        let mut unrelated = ChildGuard::spawn();
+        let replacement = unrelated.observe();
+        // Simulate reuse without making the kernel recycle a PID. A retained
+        // pidfd must still target the exited original even when a numeric
+        // fallback would match the unrelated live child.
+        observed.pid = replacement.pid;
+        observed.start_ticks = if observed.pidfd.is_some() {
+            replacement.start_ticks
+        } else {
+            replacement.start_ticks.checked_add(1).expect("birth ticks")
+        };
+        observed.kill(None);
+        assert!(
+            unrelated.0.try_wait().expect("poll unrelated child").is_none(),
+            "an exited pidfd must never fall back to its numeric PID"
+        );
+    }
+
+    #[test]
+    fn linux_process_observation_handles_unusual_process_names() {
+        let mut stat = b"123 (odd ) \xff name) S 42".to_vec();
+        for field in 5..22 {
+            stat.extend_from_slice(format!(" {field}").as_bytes());
+        }
+        stat.extend_from_slice(b" 98765 0 0");
+        let observation = parse_linux_process_observation(&stat).expect("parse process stat");
+        assert_eq!(observation.parent, sysinfo::Pid::from_u32(42));
+        assert_eq!(observation.start_ticks, 98_765);
+        assert_eq!(observation.state, b'S');
+    }
 }
 
 fn kill_process_tree_with(pid: Option<u32>, signal: sysinfo::Signal, include_process_group: bool) {
@@ -23314,6 +24063,116 @@ mod tests {
     // ========================================================================
     // Read Tool Tests
     // ========================================================================
+
+    #[test]
+    fn read_effects_follow_query_and_descriptor_backends_without_remote_resolution() {
+        let root = tempfile::tempdir().expect("workspace");
+        for name in ["plain.txt", "notes.db", "clip.mp4", "report.pdf"] {
+            std::fs::write(root.path().join(name), "plain text data\n").expect("text source");
+        }
+        std::fs::write(root.path().join("opaque.data"), b"SQLite format 3\0")
+            .expect("database header");
+        let tool = ReadTool::new(root.path());
+        for (path, raw, process, network) in [
+            ("plain.txt", false, false, false),
+            ("notes.db", false, false, false),
+            ("report.pdf", false, false, false),
+            ("missing.txt", false, false, false),
+            ("opaque.data", false, true, false),
+            ("opaque.data", true, false, false),
+            ("data.db:items", false, true, false),
+            ("data.json?q=.", false, true, false),
+            ("local://data.json?q=.", false, true, false),
+            ("https://example.invalid/data.json?q=.", false, true, true),
+            ("https://example.invalid/data.json?q=.", true, false, true),
+            ("bundle.zip:items.json?q=.", false, true, false),
+            ("bundle.zip:items.db:rows", false, false, false),
+            ("clip.mp4:42", false, true, false),
+            ("clip.mp4", true, false, false),
+        ] {
+            let effects = tool.effects_for_input(&serde_json::json!({"path": path, "raw": raw}));
+            assert_eq!(effects.processes(), process, "{path} raw={raw}");
+            assert_eq!(effects.networks(), network, "{path} raw={raw}");
+            assert_eq!(effects.parallel_safe(), !process, "{path} raw={raw}");
+        }
+        #[cfg(unix)]
+        {
+            std::fs::write(root.path().join("clip.mp4:42"), "literal colon file")
+                .expect("literal video-looking filename");
+            assert_eq!(
+                tool.effects_for_input(&serde_json::json!({"path": "clip.mp4:42"})),
+                ToolEffects::read()
+            );
+        }
+    }
+
+    #[test]
+    fn admitted_read_cannot_start_a_worker_after_the_descriptor_changes() {
+        asupersync::test_utils::run_test(|| async {
+            let root = tempfile::tempdir().expect("workspace");
+            let path = root.path().join("changing.txt");
+            std::fs::write(&path, "plain text data\n").expect("read-only source");
+            let changed = path.clone();
+            let tool = ReadTool::with_after_open_hook(root.path(), move || {
+                // Mutate the same inode, after admission and after the real
+                // execution descriptor opens, before its backend is selected.
+                std::fs::write(&changed, b"SQLite format 3\0").expect("replace source bytes");
+            });
+            let input = serde_json::json!({"path": "changing.txt"});
+            let admitted = tool.effects_for_input(&input);
+            assert_eq!(admitted, ToolEffects::read());
+            let error = tool
+                .execute_with_admitted_effects("changed-backend", input, None, None, admitted)
+                .await
+                .expect_err("a descriptor changing format cannot acquire process authority");
+            assert!(error.to_string().contains("READ_EFFECTS_CHANGED"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"SQLite format 3\0");
+            assert!(
+                ReadTool::new(root.path())
+                    .effects_for_input(&serde_json::json!({"path": "changing.txt"}))
+                    .processes()
+            );
+        });
+    }
+
+    #[test]
+    fn native_read_factory_classifies_rebased_input_and_retains_its_effect_ceiling() {
+        asupersync::test_utils::run_test(|| async {
+            let root = tempfile::tempdir().expect("workspace");
+            let nested = root.path().join("nested");
+            std::fs::create_dir(&nested).expect("factory directory");
+            std::fs::write(root.path().join("data.bin"), "plain text data\n")
+                .expect("original source");
+            std::fs::write(nested.join("data.bin"), b"SQLite format 3\0")
+                .expect("rebased database");
+            let tool = ReadTool::new(root.path());
+            let input = serde_json::json!({"path": "data.bin"});
+            let options = serde_json::json!({});
+            let admitted = tool
+                .native_read_admission(&input, None, &options)
+                .expect("native read admission")
+                .expect("original classification");
+            assert_eq!(admitted, ToolEffects::read());
+            assert!(
+                tool.native_read_admission(&input, Some("nested"), &options)
+                    .expect("native factory admission")
+                    .expect("rebased classification")
+                    .processes()
+            );
+            let error = tool
+                .execute_from_factory_with_admitted_effects(
+                    "rebased-backend",
+                    input,
+                    Some("nested"),
+                    &options,
+                    None,
+                    admitted,
+                )
+                .await
+                .expect_err("factory rebasing cannot widen granted authority");
+            assert!(error.to_string().contains("READ_EFFECTS_CHANGED"), "{error}");
+        });
+    }
 
     #[test]
     fn read_video_respects_image_policy_before_decoder_dispatch() {

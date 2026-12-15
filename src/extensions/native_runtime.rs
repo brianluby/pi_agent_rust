@@ -5,6 +5,7 @@ use super::{
     JsExtensionLoadSpec, JsExtensionRuntimeHandle, JsExtensionSnapshot,
     NativeRustExtensionLoadSpec, Result, extract_slash_command_name, parse_extension_tool_defs,
 };
+use crate::extensions_js::ModuleResolutionSnapshot;
 use crate::tools::ToolUpdate;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -556,6 +557,12 @@ impl NativeRustExtensionRuntimeHandle {
         drained
     }
 
+    /// Native descriptors do not resolve JavaScript modules.
+    pub async fn module_resolution_snapshot(&self) -> Result<ModuleResolutionSnapshot> {
+        self.ensure_running()?;
+        Ok(ModuleResolutionSnapshot::default())
+    }
+
     pub async fn reset_transient_state(&self) -> Result<()> {
         self.write_running()?.reset_transient_state();
         Ok(())
@@ -731,6 +738,23 @@ impl ExtensionRuntimeHandle {
         match self {
             Self::Js(runtime) => runtime.compat_scan_mode(),
             Self::NativeRust(_) => false,
+        }
+    }
+
+    pub(super) fn request_shutdown(&self) {
+        match self {
+            Self::Js(runtime) => runtime.request_shutdown(),
+            Self::NativeRust(runtime) => runtime.closed.store(true, Ordering::Release),
+        }
+    }
+
+    pub(super) fn same_runtime(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Js(left), Self::Js(right)) => Arc::ptr_eq(&left.exit_signal, &right.exit_signal),
+            (Self::NativeRust(left), Self::NativeRust(right)) => {
+                Arc::ptr_eq(&left.state, &right.state)
+            }
+            _ => false,
         }
     }
 
@@ -1041,6 +1065,13 @@ impl ExtensionRuntimeHandle {
         }
     }
 
+    pub async fn module_resolution_snapshot(&self) -> Result<ModuleResolutionSnapshot> {
+        match self {
+            Self::Js(runtime) => runtime.module_resolution_snapshot().await,
+            Self::NativeRust(runtime) => runtime.module_resolution_snapshot().await,
+        }
+    }
+
     pub async fn reset_transient_state(&self) -> Result<()> {
         match self {
             Self::Js(runtime) => runtime.reset_transient_state().await,
@@ -1178,6 +1209,36 @@ impl ExtensionRuntimeEngineSelection {
     pub fn from_env() -> Self {
         let value = std::env::var(Self::ENV_VAR).unwrap_or_default();
         Self::from_env_value(&value)
+    }
+}
+
+#[cfg(test)]
+mod module_resolution_tests {
+    use super::{ExtensionRuntimeHandle, ModuleResolutionSnapshot, NativeRustExtensionRuntimeHandle};
+    use futures::executor::block_on;
+    use std::time::Duration;
+
+    #[test]
+    fn native_resolution_snapshot_preserves_shutdown_errors_through_forwarding() {
+        block_on(async {
+            let native = NativeRustExtensionRuntimeHandle::start().await.unwrap();
+            let handle = ExtensionRuntimeHandle::NativeRust(native.clone());
+            let expected = ModuleResolutionSnapshot {
+                records: Vec::new(),
+                complete: true,
+            };
+            assert_eq!(native.module_resolution_snapshot().await.unwrap(), expected);
+            assert_eq!(handle.module_resolution_snapshot().await.unwrap(), expected);
+
+            assert!(handle.shutdown(Duration::ZERO).await);
+            for result in [
+                native.module_resolution_snapshot().await,
+                handle.module_resolution_snapshot().await,
+            ] {
+                let error = result.expect_err("a closed runtime cannot provide complete evidence");
+                assert!(error.to_string().contains("PI_NATIVE_RUNTIME_CLOSED"));
+            }
+        });
     }
 }
 

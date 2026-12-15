@@ -2,7 +2,7 @@
 
 This document provides a comprehensive compatibility matrix for the Pi
 extension runtime. It covers Node.js built-in module shims, Bun API surface,
-npm package stubs, and the Pi SDK -- everything an extension author needs to
+npm package resolution, scan-only placeholders, and the Pi SDK -- the interfaces an extension author needs to
 know about what works in the QuickJS-based runtime.
 
 ## Node.js Built-in Module Shims
@@ -22,7 +22,7 @@ capability-gated hostcall interface.
 | `node:events` | Full | `EventEmitter` class with `on`, `once`, `off`, `emit`, `removeListener`, `removeAllListeners`, `listenerCount`, `listeners`, `prependListener` |
 | `node:util` | Full | `inspect`, `promisify`, `callbackify`, `format`, `deprecate`, `inherits`, `debuglog`, `stripVTControlCharacters`, `types.*`, `TextEncoder`, `TextDecoder` |
 | `node:child_process` | Full | `spawn`, `spawnSync`, `execSync`, `exec`, `execFile`, `execFileSync`, `fork` (stub) |
-| `node:crypto` | Partial | `randomBytes`, `randomUUID`, `createHash` (SHA-256/SHA-384/SHA-512, SHA-1, MD5), `createHmac`, `timingSafeEqual`, `getHashes`, `pbkdf2`/`scrypt`, AES-128-GCM/AES-256-GCM `createCipheriv`/`createDecipheriv`, Ed25519 `sign`/`verify` |
+| `node:crypto` | Partial | `randomBytes`, `randomUUID`, `createHash` (SHA-256/SHA-384/SHA-512, SHA-1, MD5), `createHmac`, `timingSafeEqual`, `getHashes`, `pbkdf2`/`scrypt`, AES-128-GCM/AES-256-GCM `createCipheriv`/`createDecipheriv`, Ed25519 `sign`/`verify` and explicitly encoded `generateKeyPairSync`; `getCryptoCapabilities()` covers the provider and supported options for `generateKeyPairSync`, plus explicit unsupported results for `publicEncrypt` and `privateDecrypt` |
 | `node:http` | Partial | `request`, `get`, `STATUS_CODES`, `METHODS`, `IncomingMessage`, `ClientRequest`; outbound calls use `pi.http()`, explicit loopback `createServer` listeners are private in-memory routes |
 | `node:url` | Partial | `URL` (globalThis), `URLSearchParams`, `parse`, `format`, `resolve`, `fileURLToPath`, `pathToFileURL` |
 | `node:stream` | Partial | `Readable`, `Writable`, `Transform`, `PassThrough`, `Duplex`, `pipeline`, `finished` |
@@ -128,12 +128,20 @@ that target the Bun runtime.
 | `Bun.connect(...)` | Unsupported | Network connections outside sandbox |
 | `Bun.listen(...)` | Unsupported | Server listeners outside sandbox |
 
-## npm Package Stubs
+## npm Packages and Scan-Only Placeholders
 
-Extensions that import npm packages get virtual module stubs. These provide
-enough API surface for extensions to load and register without errors. Some
-stubs are functional (e.g., `uuid`, `shell-quote`), while others are no-ops
-for optional features.
+Installed packages resolve within the extension's owned source roots, including
+scoped packages, exact exports, ordered import/require conditions, and legacy
+main/index entries. Missing required dependencies fail in production, including
+repair modes. No-op package placeholders are available only during explicit
+`PI_EXT_COMPAT_SCAN=1` exploration and are recorded as substitutions. They do
+not establish functional compatibility or count as passing conformance.
+
+The functional providers below keep their implemented behavior. Real installed
+packages take priority over scan-only placeholders. See the
+[package resolution contract](ext-compat.md#4-installed-npm-packages-and-compatibility-scans)
+for supported formats, refusals, retained evidence, and the distinction between
+registration checks and observed tool behavior.
 
 ### Functional Stubs
 
